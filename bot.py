@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
-    CallbackQueryHandler, filters, ContextTypes,
+    CallbackQueryHandler, TypeHandler, ChatMemberHandler, filters, ContextTypes,
 )
 
 load_dotenv()
@@ -585,6 +585,12 @@ def save_map():
 
 CHATS_FILE = os.getenv("CHATS_FILE", "chats.json")
 
+# ID групи можна задати змінною на Railway — тоді бот сам просканує гілки при старті
+try:
+    GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "0") or 0)
+except ValueError:
+    GROUP_CHAT_ID = 0
+
 
 def remember_chat(chat_id, title=None):
     """Запам'ятовує групу, в якій бот бачив повідомлення (щоб /topics працював без chat_id)."""
@@ -607,7 +613,7 @@ def remember_chat(chat_id, title=None):
 
 
 def last_chat_id():
-    """Остання група, в якій бот бачив повідомлення."""
+    """Остання група, в якій бот бачив повідомлення (або GROUP_CHAT_ID з налаштувань)."""
     try:
         with open(CHATS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -616,7 +622,30 @@ def last_chat_id():
             return max(items)[1]
     except Exception:
         pass
-    return None
+    return GROUP_CHAT_ID or None
+
+
+async def scan_group(bot, chat_id):
+    """Отримує список гілок групи і заповнює мапу категорій. Повертає (topics, added, error)."""
+    try:
+        topics = await bot.get_forum_topics(chat_id=chat_id)
+    except Exception as e:
+        logger.warning("TOPIC SCAN FAILED chat=%s: %s", chat_id, e)
+        return None, 0, str(e)
+
+    added = 0
+    for t in topics:
+        name = t.name or ""
+        cat = topic_name_to_category(name)
+        if cat and THREAD_TO_CATEGORY.get(t.message_thread_id) != cat:
+            THREAD_TO_CATEGORY[t.message_thread_id] = cat
+            added += 1
+        logger.info("TOPIC chat=%s thread=%s name=%r cat=%s",
+                    chat_id, t.message_thread_id, name, cat)
+    if added:
+        save_map()
+    logger.info("TOPIC SCAN chat=%s topics=%s added=%s", chat_id, len(topics), added)
+    return topics, added, None
 
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -914,6 +943,78 @@ async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if tid:
         lines.append(f"thread_id: {tid}")
     await msg.reply_text("\n".join(lines), message_thread_id=tid)
+
+
+async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Вручну пересканувати гілки групи і оновити мапу."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if chat.type != "private" or not msg.from_user:
+        return
+    admin_id = get_admin()
+    if admin_id and msg.from_user.id != admin_id:
+        await msg.reply_text("❌ Немає доступу.")
+        return
+    args = context.args or []
+    if args and str(args[0]).lstrip("-").isdigit():
+        chat_id = int(args[0])
+    else:
+        chat_id = last_chat_id()
+    if not chat_id:
+        await msg.reply_text(
+            "❌ Немає ID групи.\n"
+            "Додайте на Railway змінну GROUP_CHAT_ID=-100... або: /scan <chat_id>"
+        )
+        return
+    topics, added, err = await scan_group(context.bot, chat_id)
+    if err:
+        await msg.reply_text(
+            f"❌ Не вдалося просканувати групу {chat_id}.\n"
+            f"Причина: {err}\n\n"
+            "Бот має бути адміном з правом «Керувати темами»."
+        )
+        return
+    names = "\n".join(
+        f"{t.message_thread_id} — {t.name}" for t in topics[:40]
+    )
+    await msg.reply_text(
+        f"✅ Група {chat_id}: знайдено гілок {len(topics)}, записано в мапу {added}.\n\n{names}"
+    )
+
+
+async def log_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Пише в лог КОЖЕН апдейт від Telegram — щоб бачити, чи бот взагалі щось отримує."""
+    try:
+        chat = update.effective_chat
+        msg = update.effective_message
+        logger.info(
+            "UPDATE chat=%s type=%s thread=%s text=%r",
+            getattr(chat, "id", None),
+            getattr(chat, "type", None),
+            getattr(msg, "message_thread_id", None) if msg else None,
+            ((getattr(msg, "text", None) or getattr(msg, "caption", None) or "")[:60]),
+        )
+    except Exception as e:
+        logger.warning("log_update failed: %s", e)
+
+
+async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Коли бота додають у групу — запам'ятовуємо її ID і одразу скануємо гілки."""
+    cm = update.my_chat_member
+    if not cm:
+        return
+    chat = cm.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    remember_chat(chat.id, chat.title)
+    new_status = getattr(cm.new_chat_member, "status", "")
+    logger.info("BOT STATUS chat=%s title=%r status=%s", chat.id, chat.title, new_status)
+    if chat.type == "supergroup" and new_status in ("administrator", "member"):
+        topics, added, err = await scan_group(context.bot, chat.id)
+        if err:
+            logger.warning("BOT ADDED scan failed chat=%s: %s", chat.id, err)
+        else:
+            logger.info("BOT ADDED scan chat=%s topics=%s added=%s", chat.id, len(topics), added)
 
 
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1533,7 +1634,16 @@ def main():
         BOT_USERNAME = me.username
         BOT_USER_ID = me.id
         logger.info("Bot @%s (id=%s) started!", BOT_USERNAME, BOT_USER_ID)
-        logger.info("CODE VERSION: anti-spam v2 (cooldown=%ss)", PROMPT_COOLDOWN_SECONDS)
+        logger.info("CODE VERSION: anti-spam v3 (cooldown=%ss)", PROMPT_COOLDOWN_SECONDS)
+        if GROUP_CHAT_ID:
+            logger.info("GROUP_CHAT_ID=%s — сканую гілки...", GROUP_CHAT_ID)
+            topics, added, err = await scan_group(app.bot, GROUP_CHAT_ID)
+            if err:
+                logger.warning("Startup scan failed: %s", err)
+            else:
+                logger.info("Startup scan: topics=%s added=%s", len(topics), added)
+        else:
+            logger.info("GROUP_CHAT_ID не заданий — /topics потребує chat_id або повідомлення в групі")
 
     app = Application.builder().token(TOKEN).post_init(on_startup).build()
 
@@ -1544,11 +1654,15 @@ def main():
     app.add_handler(CommandHandler("offer", cmd_offer))
     app.add_handler(CommandHandler("topics", cmd_topics))
     app.add_handler(CommandHandler("chatid", cmd_chatid))
+    app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(ChatMemberHandler(on_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, priv_text))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group_message))
+    # Логуємо всі апдейти (окрема група, тому не заважає іншим обробникам)
+    app.add_handler(TypeHandler(Update, log_update), group=1)
 
     logger.info("Starting...")
     app.run_polling()
