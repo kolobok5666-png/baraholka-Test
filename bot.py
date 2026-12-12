@@ -813,25 +813,47 @@ async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Показує всі гілки групи з їхніми thread_id і автоматично заповнює мапу."""
     msg = update.effective_message
     chat = update.effective_chat
-    if chat.type != "private" or not msg.from_user:
+    if not msg or not msg.from_user:
         return
+
+    in_group = chat.type in ("group", "supergroup")
     admin_id = get_admin()
-    if admin_id and msg.from_user.id != admin_id:
-        await msg.reply_text("❌ Немає доступу.")
-        return
+
+    if in_group:
+        is_admin = False
+        try:
+            member = await context.bot.get_chat_member(chat.id, msg.from_user.id)
+            is_admin = member.status in ("administrator", "creator")
+        except Exception as e:
+            logger.warning("get_chat_member failed: %s", e)
+        if not is_admin and msg.from_user.id != admin_id:
+            await msg.reply_text("❌ Команда тільки для адмінів групи.",
+                                 message_thread_id=msg.message_thread_id)
+            return
+    else:
+        if admin_id and msg.from_user.id != admin_id:
+            await msg.reply_text("❌ Немає доступу.")
+            return
 
     args = context.args or []
     if args and str(args[0]).lstrip("-").isdigit():
         chat_id = int(args[0])
     elif args:
-        await msg.reply_text("Використання: /topics або /topics <chat_id>")
+        await msg.reply_text(
+            "Використання: /topics або /topics <chat_id>",
+            message_thread_id=msg.message_thread_id,
+        )
         return
+    elif in_group:
+        chat_id = chat.id
+        remember_chat(chat.id, getattr(chat, "title", None))
     else:
         chat_id = last_chat_id()
         if not chat_id:
             await msg.reply_text(
                 "❌ Не знаю chat_id групи.\n"
-                "Напишіть будь-що в групі або: /topics <chat_id>"
+                "Напишіть /topics у самій групі — бот сам її побачить.\n"
+                "Або вкажіть ID: /topics <chat_id>"
             )
             return
 
@@ -842,12 +864,16 @@ async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "❌ Не вдалося отримати гілки.\n"
             f"Причина: {e}\n\n"
             "Переконайтеся, що бот — адмін групи з правом «Керувати темами» "
-            "і що chat_id правильний."
+            "і що chat_id правильний.",
+            message_thread_id=msg.message_thread_id,
         )
         return
 
     if not topics:
-        await msg.reply_text(f"У групі {chat_id} немає гілок (або це не форум-група).")
+        await msg.reply_text(
+            f"У групі {chat_id} немає гілок (або це не форум-група).",
+            message_thread_id=msg.message_thread_id,
+        )
         return
 
     lines = []
@@ -872,7 +898,22 @@ async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if added:
         text += f"\n\n➕ Записано в мапу: {added}"
     text += f"\n\nКнопка в гілку: /offer {chat_id} <thread_id>"
-    await msg.reply_text(text)
+    await msg.reply_text(text, message_thread_id=msg.message_thread_id)
+
+
+async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показує ID чату і гілки — працює і в групі, і в приваті."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg:
+        return
+    tid = getattr(msg, "message_thread_id", None)
+    lines = [f"chat_id: {chat.id}", f"type: {chat.type}"]
+    if getattr(chat, "title", None):
+        lines.append(f"назва: {chat.title}")
+    if tid:
+        lines.append(f"thread_id: {tid}")
+    await msg.reply_text("\n".join(lines), message_thread_id=tid)
 
 
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1502,6 +1543,7 @@ def main():
     app.add_handler(CommandHandler("stat", cmd_stat))
     app.add_handler(CommandHandler("offer", cmd_offer))
     app.add_handler(CommandHandler("topics", cmd_topics))
+    app.add_handler(CommandHandler("chatid", cmd_chatid))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
