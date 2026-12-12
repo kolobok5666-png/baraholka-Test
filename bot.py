@@ -585,11 +585,13 @@ def save_map():
 
 CHATS_FILE = os.getenv("CHATS_FILE", "chats.json")
 
-# ID групи можна задати змінною на Railway — тоді бот сам просканує гілки при старті
-try:
-    GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "0") or 0)
-except ValueError:
-    GROUP_CHAT_ID = 0
+# ID групи можна задати змінною GROUP_CHAT_ID на Railway (число -100... або @username).
+# Тоді бот сам просканує гілки при старті.
+_group_chat_raw = (os.getenv("GROUP_CHAT_ID") or os.getenv("GROUP_CHAT") or "").strip()
+if _group_chat_raw.lstrip("-").isdigit():
+    GROUP_CHAT_ID = int(_group_chat_raw)
+else:
+    GROUP_CHAT_ID = _group_chat_raw or 0
 
 
 def remember_chat(chat_id, title=None):
