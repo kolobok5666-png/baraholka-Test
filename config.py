@@ -42,4 +42,4 @@ AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
 # Тестовий режим: поки що просто пише у логи, яку групу використовує.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v2-stage1.1"
+CODE_VERSION = "v2-stage1.2"
