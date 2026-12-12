@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import asyncio
 import logging
 from datetime import datetime, timedelta
@@ -35,7 +36,7 @@ THREAD_TO_CATEGORY = {
     4: "куплю",
 }
 
-# Назви гілок основної групи як вони є в Telegram (будь-який регістр)
+# Назви гілок як вони є в Telegram (будь-який регістр, з емодзі або без)
 TOPIC_NAME_TO_CATEGORY = {
     "👕 одяг": "одяг",
     "🚲 спорт": "спорт",
@@ -48,6 +49,18 @@ TOPIC_NAME_TO_CATEGORY = {
     "🔧 інструменти": "інструменти",
     "🏠 дім": "дім",
     "🔎 куплю / шукаю": "куплю",
+    # ті самі назви без емодзі — для тестових/нових груп
+    "одяг": "одяг",
+    "спорт": "спорт",
+    "хобі": "хобі",
+    "інше": "інше",
+    "техніка": "техніка",
+    "ігри": "ігри",
+    "авто": "авто",
+    "обмін": "обмін",
+    "інструменти": "інструменти",
+    "дім": "дім",
+    "куплю": "куплю",
 }
 
 # Гілки, де бот не працює
@@ -515,7 +528,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await msg.reply_text("❌ Помилка посилання.")
                 return
 
-            category = THREAD_TO_CATEGORY.get(thread_id)
+            category = await resolve_category(context, group_chat_id, thread_id)
             if not category:
                 await msg.reply_text("❌ Гілка не знайдена.")
                 return
@@ -568,6 +581,42 @@ def load_map():
 def save_map():
     with open(MAP_FILE, "w", encoding="utf-8") as f:
         json.dump(THREAD_TO_CATEGORY, f, ensure_ascii=False, indent=2)
+
+
+CHATS_FILE = os.getenv("CHATS_FILE", "chats.json")
+
+
+def remember_chat(chat_id, title=None):
+    """Запам'ятовує групу, в якій бот бачив повідомлення (щоб /topics працював без chat_id)."""
+    try:
+        try:
+            with open(CHATS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        prev = data.get(str(chat_id)) or {}
+        new_title = title or prev.get("title", "")
+        if prev.get("title") == new_title and prev.get("ts"):
+            return
+        data[str(chat_id)] = {"title": new_title, "ts": time.time()}
+        with open(CHATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        logger.info("KNOWN_CHAT chat=%s title=%r", chat_id, new_title)
+    except Exception as e:
+        logger.warning("remember_chat failed: %s", e)
+
+
+def last_chat_id():
+    """Остання група, в якій бот бачив повідомлення."""
+    try:
+        with open(CHATS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        items = [(v.get("ts", 0), int(k)) for k, v in data.items()]
+        if items:
+            return max(items)[1]
+    except Exception:
+        pass
+    return None
 
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -720,13 +769,30 @@ async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("❌ Немає доступу.")
         return
     args = context.args or []
-    if len(args) != 2 or not str(args[0]).lstrip("-").isdigit() or not str(args[1]).lstrip("-").isdigit():
-        await msg.reply_text("Використання: /offer <chat_id> <thread_id>\nПриклад: /offer -1001234567890 27")
+    if len(args) == 1 and str(args[0]).lstrip("-").isdigit():
+        chat_id = last_chat_id()
+        if not chat_id:
+            await msg.reply_text(
+                "❌ Не знаю chat_id групи.\n"
+                "Напишіть будь-що в групі або використайте:\n"
+                "/offer <chat_id> <thread_id>"
+            )
+            return
+        thread_id = int(args[0])
+    elif len(args) == 2 and str(args[0]).lstrip("-").isdigit() and str(args[1]).lstrip("-").isdigit():
+        chat_id = int(args[0])
+        thread_id = int(args[1])
+    else:
+        await msg.reply_text(
+            "Використання:\n"
+            "/offer <thread_id> — для останньої групи, де бот бачив повідомлення\n"
+            "/offer <chat_id> <thread_id>\n\n"
+            "Список гілок і їхні ID: /topics"
+        )
         return
-    chat_id = int(args[0])
-    thread_id = int(args[1])
-    if not THREAD_TO_CATEGORY.get(thread_id):
-        await msg.reply_text("❌ Гілка не знайдена.")
+    category = await resolve_category(context, chat_id, thread_id)
+    if not category:
+        await msg.reply_text("❌ Гілка не знайдена. Перевірте ID через /topics")
         return
     sent = await context.bot.send_message(
         chat_id=chat_id,
@@ -736,10 +802,77 @@ async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
         ]),
         message_thread_id=thread_id,
+        disable_notification=True,
     )
     context.user_data["_button_msg_id"] = sent.message_id
     context.user_data["_button_chat_id"] = chat_id
     await msg.reply_text(f"✅ Повідомлення з кнопкою опубліковано у гілку {thread_id} групи {chat_id}.")
+
+
+async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показує всі гілки групи з їхніми thread_id і автоматично заповнює мапу."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if chat.type != "private" or not msg.from_user:
+        return
+    admin_id = get_admin()
+    if admin_id and msg.from_user.id != admin_id:
+        await msg.reply_text("❌ Немає доступу.")
+        return
+
+    args = context.args or []
+    if args and str(args[0]).lstrip("-").isdigit():
+        chat_id = int(args[0])
+    elif args:
+        await msg.reply_text("Використання: /topics або /topics <chat_id>")
+        return
+    else:
+        chat_id = last_chat_id()
+        if not chat_id:
+            await msg.reply_text(
+                "❌ Не знаю chat_id групи.\n"
+                "Напишіть будь-що в групі або: /topics <chat_id>"
+            )
+            return
+
+    try:
+        topics = await context.bot.get_forum_topics(chat_id=chat_id)
+    except Exception as e:
+        await msg.reply_text(
+            "❌ Не вдалося отримати гілки.\n"
+            f"Причина: {e}\n\n"
+            "Переконайтеся, що бот — адмін групи з правом «Керувати темами» "
+            "і що chat_id правильний."
+        )
+        return
+
+    if not topics:
+        await msg.reply_text(f"У групі {chat_id} немає гілок (або це не форум-група).")
+        return
+
+    lines = []
+    added = 0
+    for t in sorted(topics, key=lambda x: x.message_thread_id or 0):
+        tid = t.message_thread_id
+        name = t.name or "(без назви)"
+        cat = topic_name_to_category(name)
+        if cat:
+            if THREAD_TO_CATEGORY.get(tid) != cat:
+                THREAD_TO_CATEGORY[tid] = cat
+                added += 1
+            mark = f"✅ {CATEGORY_LABELS.get(cat, cat)}"
+        else:
+            mark = "—"
+        lines.append(f"{tid} — {name}   [{mark}]")
+
+    if added:
+        save_map()
+
+    text = f"📋 Гілки групи {chat_id}:\n" + "\n".join(lines)
+    if added:
+        text += f"\n\n➕ Записано в мапу: {added}"
+    text += f"\n\nКнопка в гілку: /offer {chat_id} <thread_id>"
+    await msg.reply_text(text)
 
 
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -821,6 +954,29 @@ def topic_name_to_category(name):
     return None
 
 
+async def resolve_category(context, chat_id, thread_id):
+    """Шукає категорію гілки: спочатку в мапі, потім за назвою теми."""
+    category = THREAD_TO_CATEGORY.get(thread_id)
+    if category:
+        return category
+    try:
+        topic = await context.bot.get_forum_topic(chat_id, thread_id)
+        category = topic_name_to_category(topic.name) if topic else None
+    except Exception as e:
+        logger.warning("Topic resolve error chat=%s thread=%s: %s", chat_id, thread_id, e)
+        return None
+    if category:
+        THREAD_TO_CATEGORY[thread_id] = category
+        save_map()
+        logger.info("Auto-mapped thread=%s -> %s", thread_id, category)
+    return category
+
+
+# Антиспам для кнопки «Створити оголошення» в гілках:
+# одне повідомлення-кнопка на гілку за цей інтервал (секунди)
+PROMPT_COOLDOWN_SECONDS = 120
+
+
 async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
@@ -828,13 +984,17 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or chat.type not in ("group", "supergroup"):
         return
 
+    remember_chat(chat.id, getattr(chat, "title", None))
+
     thread_id = getattr(msg, "message_thread_id", None)
     if not thread_id:
         return
 
     category = THREAD_TO_CATEGORY.get(thread_id)
     if not category:
-        # Якщо мапа не заповнена — логуємо thread_id щоб адмін міг заповнити мапу
+        # Пробуємо визначити категорію за назвою гілки (для нових/тестових груп)
+        category = await resolve_category(context, chat.id, thread_id)
+    if not category:
         logger.info("UNMAPPED_TOPIC chat=%s thread=%s text=%r",
                     chat.id, thread_id, (msg.text or "")[:30])
         return
@@ -842,8 +1002,46 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.from_user and msg.from_user.id == BOT_USER_ID:
         return
 
-    # Готові кнопки в гілку додає адмін через /offer — тут не тримаємо тригер за написанням
-    # (клік по кнопці вже керує процесом через deep link → бот → draft → publish)
+    # Прибираємо повідомлення користувача, як і раніше
+    try:
+        await context.bot.delete_message(chat_id=chat.id, message_id=msg.message_id)
+    except Exception as e:
+        logger.warning("Could not delete user message: %s", e)
+
+    # Антидубль: альбом (5 фото = 5 окремих повідомлень) і серія повідомлень
+    # підряд дають лише ОДНЕ повідомлення-кнопку на гілку.
+    key = (chat.id, thread_id)
+    now_ts = time.monotonic()
+    prompts = context.bot_data.setdefault("topic_prompts", {})
+    last = prompts.get(key)
+    if last and now_ts - last.get("ts", 0) < PROMPT_COOLDOWN_SECONDS:
+        return
+
+    link = f"https://t.me/{BOT_USERNAME}?start={chat.id}_{thread_id}"
+
+    # Видаляємо попередню кнопку, щоб у гілці не накопичувались повідомлення
+    prev_msg_id = last.get("msg_id") if last else None
+    if prev_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=chat.id, message_id=prev_msg_id)
+        except Exception as e:
+            logger.warning("Could not delete previous prompt: %s", e)
+
+    sent = await msg.chat.send_message(
+        "🤖 Хочете продати товар?",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Створити оголошення", url=link)],
+            [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
+        ]),
+        message_thread_id=thread_id,
+        disable_notification=True,  # без звуку та спливу в усіх учасників
+    )
+    prompts[key] = {"msg_id": sent.message_id, "ts": now_ts}
+
+    state = get_user_state(context)
+    state["_button_msg_id"] = sent.message_id
+    state["_button_chat_id"] = chat.id
+    set_user_state(context, state)
 
 
 async def priv_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1173,13 +1371,14 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             category,
         )
 
-        button_msg_id = state.get("_button_msg_id")
-        button_chat_id = state.get("_button_chat_id")
-        if button_msg_id and button_chat_id:
+        # Після публікації прибираємо кнопку-запрошення з гілки (якщо вона там ще є)
+        prompts = context.bot_data.get("topic_prompts", {})
+        topic_prompt = prompts.pop((chat_id, thread_id), None)
+        if topic_prompt and topic_prompt.get("msg_id"):
             try:
-                await context.bot.delete_message(chat_id=button_chat_id, message_id=button_msg_id)
+                await context.bot.delete_message(chat_id=chat_id, message_id=topic_prompt["msg_id"])
             except Exception as e:
-                logger.warning("Could not delete button message: %s", e)
+                logger.warning("Could not delete topic prompt: %s", e)
 
         set_user_state(context, {"phase": "idle", "data": {}, "photos": []})
         logger.info("PUBLISHED: user=%s → chat=%s thread=%s", uid, chat_id, thread_id)
@@ -1293,6 +1492,7 @@ def main():
         BOT_USERNAME = me.username
         BOT_USER_ID = me.id
         logger.info("Bot @%s (id=%s) started!", BOT_USERNAME, BOT_USER_ID)
+        logger.info("CODE VERSION: anti-spam v2 (cooldown=%ss)", PROMPT_COOLDOWN_SECONDS)
 
     app = Application.builder().token(TOKEN).post_init(on_startup).build()
 
@@ -1301,6 +1501,7 @@ def main():
     app.add_handler(CommandHandler("set_admin", cmd_set_admin))
     app.add_handler(CommandHandler("stat", cmd_stat))
     app.add_handler(CommandHandler("offer", cmd_offer))
+    app.add_handler(CommandHandler("topics", cmd_topics))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
@@ -1313,4 +1514,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
