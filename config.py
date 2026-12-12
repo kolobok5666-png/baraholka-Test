@@ -8,14 +8,19 @@ load_dotenv()
 BOT_TOKEN = (os.getenv("TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 
 # Telegram ID адміністратора (твій особистий ID).
+# Можна задати змінну ADMIN_ID у Railway або вписати тут.
+HARDCODED_ADMIN_ID = 461432212
+
 try:
     ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 except ValueError:
     ADMIN_ID = 0
+if not ADMIN_ID:
+    ADMIN_ID = HARDCODED_ADMIN_ID
 
 # ID тестової групи: число -100... або @username.
 # Можна або задати змінну GROUP_CHAT_ID у Railway, або вписати ID прямо тут.
-HARDCODED_GROUP_CHAT_ID = ""  # напр. "-1001234567890"
+HARDCODED_GROUP_CHAT_ID = "-1004313108753"  # тестова група «Baraholka TEST»
 
 _group_raw = (
     os.getenv("GROUP_CHAT_ID")
@@ -42,4 +47,5 @@ AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
 # Тестовий режим: поки що просто пише у логи, яку групу використовує.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v2-stage1.2"
+CODE_VERSION = "v2-stage1.3"
+
