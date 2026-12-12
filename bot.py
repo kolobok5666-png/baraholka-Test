@@ -2,7 +2,7 @@ import asyncio
 import logging
 import sys
 
-from aiogram import Bot, Dispatcher
+from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -20,6 +20,36 @@ logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
 )
 logger = logging.getLogger("v2")
+
+
+class UpdateLogger(BaseMiddleware):
+    """Пише в лог, з якого чату прийшло повідомлення (для налаштування ID)."""
+
+    async def __call__(self, handler, event, data):
+        try:
+            msg = getattr(event, "message", None) or getattr(event, "edited_message", None)
+            if msg is not None:
+                logger.info(
+                    "UPDATE chat=%s type=%s title=%r thread=%s from=%s text=%r",
+                    msg.chat.id,
+                    msg.chat.type,
+                    msg.chat.title,
+                    msg.message_thread_id,
+                    msg.from_user.id if msg.from_user else None,
+                    (msg.text or msg.caption or "")[:80],
+                )
+            else:
+                cq = getattr(event, "callback_query", None)
+                if cq is not None:
+                    logger.info(
+                        "CALLBACK chat=%s data=%r from=%s",
+                        cq.message.chat.id if cq.message else None,
+                        cq.data,
+                        cq.from_user.id if cq.from_user else None,
+                    )
+        except Exception:
+            pass
+        return await handler(event, data)
 
 
 async def main():
@@ -57,6 +87,7 @@ async def main():
         logger.warning("GROUP_CHAT_ID не заданий — публікація і модерація вимкнені")
 
     dp = Dispatcher(storage=MemoryStorage())
+    dp.update.outer_middleware(UpdateLogger())
     dp.include_router(user_router)
     dp.include_router(group_router)
 
