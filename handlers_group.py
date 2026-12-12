@@ -48,7 +48,10 @@ def _is_target_chat(chat) -> bool:
     return (chat.username or "").lower() == str(config.GROUP_CHAT_ID).lstrip("@").lower()
 
 
-@router.message(F.chat.type.in_({"group", "supergroup"}))
+@router.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    ~F.text.startswith("/"),
+)
 async def moderate_group(message: Message, bot: Bot):
     chat = message.chat
     if not _is_target_chat(chat):
