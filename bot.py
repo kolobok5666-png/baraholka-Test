@@ -101,7 +101,7 @@ AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
 # Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v3-single-4"
+CODE_VERSION = "v3-single-5"
 
 
 # ===========================================================================
@@ -807,6 +807,27 @@ async def get_user_ads(user_id: int, limit: int = 20):
         return await cur.fetchall()
 
 
+async def fix_ads_owner(old_user_id: int, new_user_id: int) -> int:
+    """Виправляє старі оголошення, створені від імені бота.
+
+    Через помилку в майстрі (натиснута кнопка «Подати оголошення»)
+    оголошення зберігалися з user_id бота. Повертаємо їх адміністратору,
+    щоб вони з'явилися в «Моїх оголошеннях» і їх можна було видалити.
+    """
+    if not old_user_id or not new_user_id or old_user_id == new_user_id:
+        return 0
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "UPDATE ads SET user_id=? WHERE user_id=?",
+            (new_user_id, old_user_id),
+        )
+        moved = cur.rowcount or 0
+        # Чернетки, збережені під id бота, небезпечні — прибираємо.
+        await conn.execute("DELETE FROM drafts WHERE user_id=?", (old_user_id,))
+        await conn.commit()
+        return int(moved)
+
+
 async def delete_ad(ad_id: int):
     async with _connect() as conn:
         await conn.execute("DELETE FROM ad_photos WHERE ad_id=?", (ad_id,))
@@ -907,8 +928,14 @@ async def _persist(state: FSMContext):
         await save_draft(uid, step, await state.get_data())
 
 
-def _user_data(message: Message) -> dict:
-    user = message.from_user
+def _user_data(message: Message, user=None) -> dict:
+    """Дані користувача для майстра.
+
+    Важливо: для callback-кнопок ``message.from_user`` — це БОТ, а не
+    людина (повідомлення з меню надіслав бот). Тому справжнього
+    користувача передаємо окремо через ``user``.
+    """
+    user = user or message.from_user
     return {
         "user_id": user.id,
         "username": user.username or "",
@@ -922,8 +949,9 @@ def _user_data(message: Message) -> dict:
 async def _start_new(message: Message, state: FSMContext,
                      category_key: str | None = None,
                      chat_id: int | None = None,
-                     thread_id: int | None = None):
-    data = _user_data(message)
+                     thread_id: int | None = None,
+                     user=None):
+    data = _user_data(message, user)
     if category_key:
         data["category_key"] = category_key
     if chat_id:
@@ -1294,14 +1322,15 @@ async def menu_new(q: CallbackQuery, state: FSMContext):
             reply_markup=draft_kb(),
         )
         return
-    await _start_new(q.message, state)
+    # q.from_user — це реальна людина, q.message.from_user — бот.
+    await _start_new(q.message, state, user=q.from_user)
 
 
 @router.callback_query(F.data == "draft:new")
 async def draft_new(q: CallbackQuery, state: FSMContext):
     await q.answer()
     await delete_draft(q.from_user.id)
-    await _start_new(q.message, state)
+    await _start_new(q.message, state, user=q.from_user)
 
 
 @router.callback_query(F.data == "draft:continue")
@@ -2288,6 +2317,16 @@ async def main():
         bot_username, me.id, CODE_VERSION, TEST_MODE,
     )
     logger.info("DB_PATH=%s", DB_PATH)
+
+    # Разова перевірка: повертаємо адміністратору оголошення, які стара
+    # версія помилково зберегла з user_id бота.
+    try:
+        moved = await fix_ads_owner(me.id, ADMIN_ID)
+        if moved:
+            logger.info("Fixed ads owner: bot(%s) -> admin(%s), ads=%s",
+                        me.id, ADMIN_ID, moved)
+    except Exception as e:
+        logger.warning("fix_ads_owner failed: %s", e)
 
     if GROUP_CHAT_ID:
         try:
