@@ -1,0 +1,2040 @@
+"""Барахолка v3 — увесь бот в ОДНОМУ файлі bot.py.
+
+Що вміє:
+- головне меню в приватному чаті;
+- створення оголошення покроково (категорія → підкатегорія → фото →
+  назва → опис → ціна → місто → доставка → контакт → перегляд);
+- публікація оголошення в потрібну гілку групи;
+- кнопки категорій будуються з реальних гілок (без «Правил» і чату);
+- видалення прямих повідомлень користувачів у тематичних гілках;
+- тиха кнопка-підказка в гілці (не частіше ніж раз на 2 хвилини);
+- чернетки, користувачі, оголошення — у SQLite (не в пам'яті);
+- тестовий режим, команди /scan, /map, /unmap, /topics, /version, /chatid.
+
+Запуск на Railway: python3 bot.py (див. Procfile).
+"""
+
+import asyncio
+import json
+import logging
+import os
+import sys
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from html import escape
+
+import aiosqlite
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logger = logging.getLogger("baraholka")
+
+
+# ===========================================================================
+# 1. НАЛАШТУВАННЯ
+# ===========================================================================
+
+# Токен бота від @BotFather. На Railway змінна має називатися TOKEN.
+BOT_TOKEN = (os.getenv("TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+
+# Telegram ID адміністратора.
+HARDCODED_ADMIN_ID = 461432212
+
+try:
+    ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+except ValueError:
+    ADMIN_ID = 0
+if not ADMIN_ID:
+    ADMIN_ID = HARDCODED_ADMIN_ID
+
+# ID групи: число -100... або @username.
+HARDCODED_GROUP_CHAT_ID = "-1004313108753"  # тестова група «Baraholka TEST»
+
+_group_raw = (
+    os.getenv("GROUP_CHAT_ID")
+    or os.getenv("GROUP_CHAT")
+    or HARDCODED_GROUP_CHAT_ID
+    or ""
+).strip()
+if _group_raw.lstrip("-").isdigit():
+    GROUP_CHAT_ID = int(_group_raw)
+else:
+    GROUP_CHAT_ID = _group_raw  # @username або порожньо
+
+# Відомі гілки: thread_id -> ключ категорії.
+# "правила" (та подібні) — гілка, у якій бот НЕ модерує.
+HARDCODED_TOPICS: dict[int, str] = {
+    33: "техніка",
+    2: "авто",
+    3: "одяг",
+    4: "аукціон",
+    217: "правила",
+}
+
+# SQLite. На Railway з Volume база автоматично ляже в /data.
+_default_db = "/data/baraholka.db" if os.path.isdir("/data") else "baraholka.db"
+DB_PATH = os.getenv("DB_PATH") or _default_db
+
+# Скільки секунд не повторювати кнопку-підказку в одній гілці.
+PROMPT_COOLDOWN = int(os.getenv("PROMPT_COOLDOWN", "120") or 120)
+
+MAX_PHOTOS = int(os.getenv("MAX_PHOTOS", "10") or 10)
+AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
+
+# Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
+TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
+
+CODE_VERSION = "v3-single"
+
+
+# ===========================================================================
+# 2. КАТЕГОРІЇ
+# ===========================================================================
+
+CATEGORIES = [
+    {
+        "key": "техніка",
+        "title": "📱 Техніка",
+        "subs": ["Телефони", "Комп'ютери", "Побутова техніка", "Інше"],
+    },
+    {
+        "key": "авто",
+        "title": "🚗 Авто",
+        "subs": ["Запчастини", "Диски та шини", "Аксесуари", "Інше"],
+    },
+    {
+        "key": "одяг",
+        "title": "👕 Одяг",
+        "subs": ["Чоловіче", "Жіноче", "Дитяче", "Взуття", "Інше"],
+    },
+    {
+        "key": "аукціон",
+        "title": "🔨 Аукціон",
+        "subs": ["Лоти", "Колекційне", "Інше"],
+    },
+    {
+        "key": "ігри",
+        "title": "🎮 Ігри",
+        "subs": ["Консолі", "Ігри", "Аксесуари", "Інше"],
+    },
+    {
+        "key": "інше",
+        "title": "📦 Інше",
+        "subs": [],
+    },
+]
+
+CATEGORY_TITLE = {c["key"]: c["title"] for c in CATEGORIES}
+
+# Гілки, у яких бот не працює і не видаляє повідомлення.
+IGNORED_TOPIC_WORDS = (
+    "правила", "спілкування", "загальне", "флуд", "offtop", "general", "чат",
+)
+
+# Ключові слова для автовизначення категорії за назвою теми.
+TOPIC_KEYWORDS = {
+    "техніка": ("техніка", "техника", "технік", "електроніка"),
+    "авто": ("авто", "автомобіл", "машин"),
+    "одяг": ("одяг", "одеж", "взуття", "речі"),
+    "аукціон": ("аукціон", "аукцион", "лот", "торги", "ставк"),
+    "ігри": ("ігри", "игри", "ігр", "консол"),
+    "інше": ("інше", "прочее", "різне", "всякое"),
+}
+
+
+def detect_category(topic_name: str):
+    """Повертає ключ категорії за назвою гілки або None."""
+    if not topic_name:
+        return None
+    low = " ".join(topic_name.lower().split())
+    for word in IGNORED_TOPIC_WORDS:
+        if word in low:
+            return None
+    for key, words in TOPIC_KEYWORDS.items():
+        if any(word in low for word in words):
+            return key
+    return None
+
+
+def category_from_text(text: str):
+    """Ключ категорії з короткого тексту (ключ, назва або ключове слово)."""
+    if not text:
+        return None
+    low = " ".join(text.lower().split())
+    for key, title in CATEGORY_TITLE.items():
+        if low == key or low == title.lower():
+            return key
+    return detect_category(text)
+
+
+def _exact_category(text: str):
+    """Категорія лише за точним збігом («техніка», «📱 Техніка»).
+
+    Потрібно, щоб адміністратор випадково не переприв'язав гілку
+    звичайною фразою на кшталт «продам техніку».
+    """
+    low = " ".join((text or "").lower().split())
+    if not low:
+        return None
+    for key, title in CATEGORY_TITLE.items():
+        if low == key or low == title.lower():
+            return key
+    return None
+
+
+def subcategories(category_key: str):
+    for cat in CATEGORIES:
+        if cat["key"] == category_key:
+            return cat["subs"]
+    return []
+
+
+def is_ignored_topic(name: str) -> bool:
+    """True, якщо гілка службова (правила, загальний чат тощо)."""
+    low = " ".join((name or "").lower().split())
+    return any(word in low for word in IGNORED_TOPIC_WORDS)
+
+
+def available_categories(topic_map=None):
+    """Категорії, для яких у групі реально є гілка.
+
+    Службові гілки («правила», загальний чат) у кнопки не потрапляють.
+    Якщо мапа порожня — показуємо всі категорії довідника.
+    """
+    if topic_map is None:
+        topic_map = HARDCODED_TOPICS
+
+    keys: list[str] = []
+    for raw in (topic_map or {}).values():
+        key = (raw or "").strip().lower()
+        if not key or is_ignored_topic(key):
+            continue
+        if key not in keys:
+            keys.append(key)
+
+    if not keys:
+        return list(CATEGORIES)
+
+    result = [cat for cat in CATEGORIES if cat["key"] in keys]
+    for key in keys:
+        if not any(cat["key"] == key for cat in result):
+            result.append({"key": key, "title": key.capitalize(), "subs": []})
+    return result
+
+
+def _cat_label(key) -> str:
+    if not key:
+        return "—"
+    return CATEGORY_TITLE.get(key, str(key))
+
+
+# ===========================================================================
+# 3. ТЕКСТИ
+# ===========================================================================
+
+def money(value: int) -> str:
+    return f"{int(value):,}".replace(",", " ")
+
+
+def price_text(kind: str | None, value: int | None) -> str:
+    if kind == "free":
+        return "Безкоштовно"
+    if kind == "deal":
+        return "Договірна"
+    if kind == "fixed" and value:
+        return f"{money(value)} грн"
+    return "Договірна"
+
+
+def seller_text(contact_mode: str | None, username: str | None,
+                full_name: str | None) -> str:
+    if contact_mode == "username" and username:
+        return f"@{username}"
+    if contact_mode == "username" and full_name:
+        return escape(full_name)
+    return "через бота (контакт приховано)"
+
+
+def build_ad_text(data: dict) -> str:
+    """Повний текст оголошення у єдиному шаблоні."""
+    title = escape(data.get("title") or "")
+    description = escape(data.get("description") or "")
+    city = escape(data.get("city") or "")
+    delivery = escape(", ".join(data.get("delivery") or []) or "За домовленістю")
+    price = price_text(data.get("price_kind"), data.get("price_value"))
+    seller = seller_text(
+        data.get("contact_mode"), data.get("contact_username"), data.get("full_name")
+    )
+
+    lines = ["🟢 <b>ПРОДАЖ</b>", "", f"<b>{title}</b>"]
+    if description:
+        lines += ["", "📝 <b>Опис:</b>", description]
+    lines += [
+        "",
+        f"💰 <b>Ціна:</b> {price}",
+        f"📍 <b>Місто:</b> {city}",
+        f"🚚 <b>Доставка:</b> {delivery}",
+        "",
+        f"👤 <b>Продавець:</b> {seller}",
+    ]
+    return "\n".join(lines)
+
+
+def build_short_caption(data: dict) -> str:
+    """Короткий підпис до альбому, якщо повний текст > 1024 символів."""
+    title = escape(data.get("title") or "")
+    price = price_text(data.get("price_kind"), data.get("price_value"))
+    city = escape(data.get("city") or "")
+    return f"🟢 <b>ПРОДАЖ</b>\n\n<b>{title}</b>\n💰 {price}\n📍 {city}"
+
+
+def preview_text(data: dict) -> str:
+    cat = CATEGORY_TITLE.get(data.get("category_key"), data.get("category_key") or "")
+    sub = data.get("subcategory") or "—"
+    photos = len(data.get("photos") or [])
+    return (
+        "👀 <b>Попередній перегляд</b>\n\n"
+        f"Категорія: {cat}\n"
+        f"Підкатегорія: {escape(sub)}\n"
+        f"Фото: {photos}\n\n"
+        "──────────────\n\n" + build_ad_text(data)
+    )
+
+
+RULES_TEXT = (
+    "ℹ️ <b>Правила та допомога</b>\n\n"
+    "1. Оголошення публікуються тільки через бота.\n"
+    "2. Прямі повідомлення в тематичних гілках видаляються.\n"
+    "3. Заборонені шахрайство, зброя, наркотики та інші незаконні товари.\n"
+    "4. До 10 фото на оголошення.\n"
+    "5. Оголошення активне 30 днів.\n\n"
+    "Якщо щось не працює — напишіть адміністратору групи."
+)
+
+STAGE_SOON = "🚧 Цей розділ з'явиться на наступному етапі розробки."
+
+
+# ===========================================================================
+# 4. КЛАВІАТУРИ
+# ===========================================================================
+
+def main_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Подати оголошення", callback_data="menu:new")],
+            [
+                InlineKeyboardButton(text="📦 Мої оголошення", callback_data="menu:my"),
+                InlineKeyboardButton(text="🔎 Пошук товарів", callback_data="menu:search"),
+            ],
+            [
+                InlineKeyboardButton(text="❤️ Обране", callback_data="menu:fav"),
+                InlineKeyboardButton(text="🔔 Мої сповіщення", callback_data="menu:notify"),
+            ],
+            [InlineKeyboardButton(text="ℹ️ Правила та допомога", callback_data="menu:rules")],
+        ]
+    )
+
+
+def categories_kb() -> InlineKeyboardMarkup:
+    """Кнопки лише тих категорій, які мають реальну гілку в групі."""
+    cats = available_categories(HARDCODED_TOPICS)
+    rows = [
+        [InlineKeyboardButton(text=cat["title"], callback_data=f"cat:{cat['key']}")]
+        for cat in cats
+    ]
+    rows.append([InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def subcategories_kb(category_key: str) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=title, callback_data=f"sub:{index}")]
+        for index, title in enumerate(subcategories(category_key))
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="wizard:back"),
+            InlineKeyboardButton(text="❌ Скасувати", callback_data="wizard:cancel"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def photos_kb(count: int) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(text="✅ Далі", callback_data="photos:done"),
+            InlineKeyboardButton(text=f"🗑 Очистити ({count})", callback_data="photos:clear"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="wizard:back"),
+            InlineKeyboardButton(text="❌ Скасувати", callback_data="wizard:cancel"),
+        ],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def price_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💰 Вказати ціну", callback_data="price:fixed")],
+            [
+                InlineKeyboardButton(text="🤝 Договірна", callback_data="price:deal"),
+                InlineKeyboardButton(text="🎁 Безкоштовно", callback_data="price:free"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="wizard:back"),
+                InlineKeyboardButton(text="❌ Скасувати", callback_data="wizard:cancel"),
+            ],
+        ]
+    )
+
+
+DELIVERY_OPTIONS = [
+    ("nova", "📦 Нова пошта"),
+    ("ukr", "📮 Укрпошта"),
+    ("pickup", "🏬 Самовивіз"),
+    ("meet", "🤝 Особиста зустріч"),
+    ("other", "🚚 Інше"),
+]
+
+
+def delivery_kb(selected) -> InlineKeyboardMarkup:
+    selected = set(selected or [])
+    rows = []
+    for key, label in DELIVERY_OPTIONS:
+        mark = "✅ " if key in selected else ""
+        rows.append(
+            [InlineKeyboardButton(text=mark + label, callback_data=f"deliv:{key}")]
+        )
+    rows.append([InlineKeyboardButton(text="➡️ Далі", callback_data="deliv:done")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="wizard:back"),
+            InlineKeyboardButton(text="❌ Скасувати", callback_data="wizard:cancel"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def delivery_label(keys) -> str:
+    mapping = dict(DELIVERY_OPTIONS)
+    return ", ".join(mapping[key].split(" ", 1)[1] for key in keys if key in mapping)
+
+
+def contact_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="👤 Мій Telegram-профіль", callback_data="contact:username"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔒 Через бота (приховати)", callback_data="contact:bot"
+                )
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="wizard:back"),
+                InlineKeyboardButton(text="❌ Скасувати", callback_data="wizard:cancel"),
+            ],
+        ]
+    )
+
+
+def preview_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Опублікувати", callback_data="preview:publish")],
+            [InlineKeyboardButton(text="✏️ Редагувати", callback_data="preview:edit")],
+            [InlineKeyboardButton(text="❌ Скасувати", callback_data="wizard:cancel")],
+        ]
+    )
+
+
+def edit_fields_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📦 Назва", callback_data="edit:title"),
+                InlineKeyboardButton(text="📝 Опис", callback_data="edit:description"),
+            ],
+            [
+                InlineKeyboardButton(text="💰 Ціна", callback_data="edit:price"),
+                InlineKeyboardButton(text="📍 Місто", callback_data="edit:city"),
+            ],
+            [
+                InlineKeyboardButton(text="🚚 Доставка", callback_data="edit:delivery"),
+                InlineKeyboardButton(text="👤 Контакт", callback_data="edit:contact"),
+            ],
+            [InlineKeyboardButton(text="🖼 Фото", callback_data="edit:photos")],
+            [InlineKeyboardButton(text="⬅️ До перегляду", callback_data="preview:show")],
+        ]
+    )
+
+
+def draft_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="▶️ Продовжити чернетку", callback_data="draft:continue")],
+            [InlineKeyboardButton(text="🆕 Почати нове", callback_data="draft:new")],
+        ]
+    )
+
+
+def cancel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Скасувати", callback_data="wizard:cancel")]
+        ]
+    )
+
+
+def ad_contact_kb(ad_id: int, url: str | None) -> InlineKeyboardMarkup:
+    if url:
+        button = InlineKeyboardButton(text="💬 Написати продавцю", url=url)
+    else:
+        button = InlineKeyboardButton(
+            text="💬 Написати через бота", callback_data=f"ad:contact:{ad_id}"
+        )
+    return InlineKeyboardMarkup(inline_keyboard=[[button]])
+
+
+def prompt_kb(bot_username: str, chat_id: int, thread_id: int) -> InlineKeyboardMarkup:
+    url = f"https://t.me/{bot_username}?start={chat_id}_{thread_id}"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Створити оголошення", url=url)]
+        ]
+    )
+
+
+# ===========================================================================
+# 5. КРОКИ МАЙСТРА
+# ===========================================================================
+
+class AdForm(StatesGroup):
+    category = State()
+    subcategory = State()
+    photos = State()
+    title = State()
+    description = State()
+    price = State()
+    price_value = State()
+    city = State()
+    delivery = State()
+    contact = State()
+    preview = State()
+
+
+# ===========================================================================
+# 6. БАЗА ДАНИХ
+# ===========================================================================
+
+def now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    username TEXT,
+    full_name TEXT,
+    created_at TEXT NOT NULL,
+    last_seen TEXT
+);
+
+CREATE TABLE IF NOT EXISTS categories (
+    key TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    sort INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS subcategories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    sort INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (category_key, title)
+);
+
+CREATE TABLE IF NOT EXISTS topics (
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL,
+    name TEXT,
+    category_key TEXT,
+    updated_at TEXT,
+    PRIMARY KEY (chat_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS ads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    category_key TEXT,
+    subcategory TEXT,
+    title TEXT,
+    description TEXT,
+    price_kind TEXT,
+    price_value INTEGER,
+    city TEXT,
+    delivery TEXT,
+    contact_mode TEXT,
+    contact_username TEXT,
+    chat_id INTEGER,
+    thread_id INTEGER,
+    group_message_ids TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    published_at TEXT,
+    expires_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ad_photos (
+    ad_id INTEGER NOT NULL,
+    file_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (ad_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+    user_id INTEGER PRIMARY KEY,
+    step TEXT,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS favorites (
+    user_id INTEGER NOT NULL,
+    ad_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, ad_id)
+);
+
+CREATE TABLE IF NOT EXISTS admin_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER,
+    action TEXT,
+    payload TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ads_user ON ads(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_ads_status ON ads(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_ads_published ON ads(chat_id, thread_id);
+CREATE INDEX IF NOT EXISTS idx_topics_cat ON topics(chat_id, category_key);
+CREATE INDEX IF NOT EXISTS idx_fav_user ON favorites(user_id);
+"""
+
+
+@asynccontextmanager
+async def _connect():
+    conn = await aiosqlite.connect(DB_PATH)
+    conn.row_factory = aiosqlite.Row
+    try:
+        await conn.execute("PRAGMA journal_mode=WAL")
+        await conn.execute("PRAGMA synchronous=NORMAL")
+        await conn.execute("PRAGMA foreign_keys=ON")
+        await conn.execute("PRAGMA busy_timeout=5000")
+        yield conn
+    finally:
+        await conn.close()
+
+
+async def init_db():
+    async with _connect() as conn:
+        await conn.executescript(SCHEMA)
+        for sort, cat in enumerate(CATEGORIES, start=1):
+            await conn.execute(
+                "INSERT OR REPLACE INTO categories (key, title, sort) VALUES (?, ?, ?)",
+                (cat["key"], cat["title"], sort),
+            )
+            for sub_sort, sub in enumerate(cat["subs"], start=1):
+                await conn.execute(
+                    "INSERT OR IGNORE INTO subcategories (category_key, title, sort) "
+                    "VALUES (?, ?, ?)",
+                    (cat["key"], sub, sub_sort),
+                )
+        await conn.commit()
+
+
+async def upsert_user(user_id: int, username: str | None, full_name: str | None):
+    async with _connect() as conn:
+        await conn.execute(
+            "INSERT INTO users (id, username, full_name, created_at, last_seen) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET username=excluded.username, "
+            "full_name=excluded.full_name, last_seen=excluded.last_seen",
+            (user_id, username or "", full_name or "", now(), now()),
+        )
+        await conn.commit()
+
+
+async def replace_topics(chat_id: int, topics):
+    """topics: список dict(thread_id, name, category_key)."""
+    async with _connect() as conn:
+        await conn.execute("DELETE FROM topics WHERE chat_id=?", (chat_id,))
+        for topic in topics:
+            await conn.execute(
+                "INSERT INTO topics (chat_id, thread_id, name, category_key, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    chat_id,
+                    topic["thread_id"],
+                    topic.get("name") or "",
+                    topic.get("category_key"),
+                    now(),
+                ),
+            )
+        await conn.commit()
+
+
+async def get_topics(chat_id: int):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT thread_id, name, category_key FROM topics "
+            "WHERE chat_id=? ORDER BY thread_id",
+            (chat_id,),
+        )
+        return await cur.fetchall()
+
+
+async def get_topic(chat_id: int, thread_id: int):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT thread_id, name, category_key FROM topics "
+            "WHERE chat_id=? AND thread_id=?",
+            (chat_id, thread_id),
+        )
+        return await cur.fetchone()
+
+
+async def find_topic_for_category(chat_id: int, category_key: str):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT thread_id, name, category_key FROM topics "
+            "WHERE chat_id=? AND category_key=? LIMIT 1",
+            (chat_id, category_key),
+        )
+        return await cur.fetchone()
+
+
+async def create_ad(data: dict) -> int:
+    delivery = data.get("delivery")
+    if isinstance(delivery, list):
+        delivery = ", ".join(delivery)
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "INSERT INTO ads (user_id, status, category_key, subcategory, title, "
+            "description, price_kind, price_value, city, delivery, contact_mode, "
+            "contact_username, created_at) "
+            "VALUES (?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                data["user_id"],
+                data.get("category_key"),
+                data.get("subcategory"),
+                data.get("title"),
+                data.get("description"),
+                data.get("price_kind"),
+                data.get("price_value"),
+                data.get("city"),
+                delivery,
+                data.get("contact_mode"),
+                data.get("contact_username"),
+                now(),
+            ),
+        )
+        ad_id = cur.lastrowid
+        for position, file_id in enumerate(data.get("photos") or []):
+            await conn.execute(
+                "INSERT INTO ad_photos (ad_id, file_id, position) VALUES (?, ?, ?)",
+                (ad_id, file_id, position),
+            )
+        await conn.commit()
+        return ad_id
+
+
+async def mark_ad_published(ad_id: int, chat_id: int, thread_id: int, message_ids):
+    async with _connect() as conn:
+        await conn.execute(
+            "UPDATE ads SET status='active', chat_id=?, thread_id=?, "
+            "group_message_ids=?, published_at=?, updated_at=? WHERE id=?",
+            (chat_id, thread_id, json.dumps(message_ids), now(), now(), ad_id),
+        )
+        await conn.commit()
+
+
+async def delete_ad(ad_id: int):
+    async with _connect() as conn:
+        await conn.execute("DELETE FROM ad_photos WHERE ad_id=?", (ad_id,))
+        await conn.execute("DELETE FROM ads WHERE id=?", (ad_id,))
+        await conn.commit()
+
+
+async def save_draft(user_id: int, step: str, data: dict):
+    async with _connect() as conn:
+        await conn.execute(
+            "INSERT INTO drafts (user_id, step, data, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET step=excluded.step, "
+            "data=excluded.data, updated_at=excluded.updated_at",
+            (user_id, step, json.dumps(data, ensure_ascii=False), now()),
+        )
+        await conn.commit()
+
+
+async def get_draft(user_id: int):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT step, data FROM drafts WHERE user_id=?", (user_id,)
+        )
+        row = await cur.fetchone()
+        if not row:
+            return None
+        return {"step": row["step"], "data": json.loads(row["data"])}
+
+
+async def delete_draft(user_id: int):
+    async with _connect() as conn:
+        await conn.execute("DELETE FROM drafts WHERE user_id=?", (user_id,))
+        await conn.commit()
+
+
+# ===========================================================================
+# 7. СТАН ПРОЦЕСУ
+# ===========================================================================
+
+bot_username = ""
+
+# (chat_id, thread_id) -> {"message_id": int, "ts": float}
+prompts: dict[tuple[int, int], dict] = {}
+
+router = Router()
+
+
+# ===========================================================================
+# 8. ПРИВАТНИЙ ЧАТ: МЕНЮ І МАЙСТЕР
+# ===========================================================================
+
+async def _persist(state: FSMContext):
+    uid = (await state.get_data()).get("user_id")
+    if not uid:
+        return
+    step = ((await state.get_state()) or "").split(":")[-1]
+    if step:
+        await save_draft(uid, step, await state.get_data())
+
+
+def _user_data(message: Message) -> dict:
+    user = message.from_user
+    return {
+        "user_id": user.id,
+        "username": user.username or "",
+        "full_name": user.full_name,
+        "photos": [],
+        "delivery_keys": [],
+        "delivery": [],
+    }
+
+
+async def _start_new(message: Message, state: FSMContext,
+                     category_key: str | None = None,
+                     chat_id: int | None = None,
+                     thread_id: int | None = None):
+    data = _user_data(message)
+    if category_key:
+        data["category_key"] = category_key
+    if chat_id:
+        data["chat_id"] = chat_id
+    if thread_id:
+        data["thread_id"] = thread_id
+    await state.set_data(data)
+    if category_key:
+        await _ask_subcategory_or_photos(message, state)
+    else:
+        await state.set_state(AdForm.category)
+        await message.answer(
+            "➕ <b>Нове оголошення</b>\n\n"
+            "Крок 1 із 9. Оберіть категорію товару:",
+            reply_markup=categories_kb(),
+        )
+
+
+async def _ask_subcategory_or_photos(message: Message, state: FSMContext):
+    data = await state.get_data()
+    cat = data.get("category_key")
+    subs = subcategories(cat)
+    if subs:
+        await state.set_state(AdForm.subcategory)
+        await message.answer(
+            "Оберіть підкатегорію:", reply_markup=subcategories_kb(cat)
+        )
+    else:
+        await _ask_photos(message, state)
+
+
+async def _ask_photos(message: Message, state: FSMContext):
+    data = await state.get_data()
+    count = len(data.get("photos") or [])
+    await state.set_state(AdForm.photos)
+    await _persist(state)
+    await message.answer(
+        f"📸 <b>Крок 2 із 9. Фотографії</b>\n\n"
+        f"Надішліть до {MAX_PHOTOS} фото товару (можна альбомом).\n"
+        f"Додано: {count}/{MAX_PHOTOS}.",
+        reply_markup=photos_kb(count),
+    )
+
+
+async def _ask_title(message: Message, state: FSMContext):
+    await state.set_state(AdForm.title)
+    await _persist(state)
+    await message.answer(
+        "📦 <b>Крок 3 із 9. Назва товару</b>\n\n"
+        "Напишіть коротку назву (3–120 символів).",
+        reply_markup=cancel_kb(),
+    )
+
+
+async def _ask_description(message: Message, state: FSMContext):
+    await state.set_state(AdForm.description)
+    await _persist(state)
+    await message.answer(
+        "📝 <b>Крок 4 із 9. Опис</b>\n\n"
+        "Опишіть стан, особливості, комплектацію (10–2000 символів).",
+        reply_markup=cancel_kb(),
+    )
+
+
+async def _ask_price(message: Message, state: FSMContext):
+    await state.set_state(AdForm.price)
+    await _persist(state)
+    await message.answer(
+        "💰 <b>Крок 5 із 9. Ціна</b>\n\nОберіть варіант:",
+        reply_markup=price_kb(),
+    )
+
+
+async def _ask_city(message: Message, state: FSMContext):
+    await state.set_state(AdForm.city)
+    await _persist(state)
+    await message.answer(
+        "📍 <b>Крок 6 із 9. Місто</b>\n\nНапишіть назву міста.",
+        reply_markup=cancel_kb(),
+    )
+
+
+async def _ask_delivery(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await state.set_state(AdForm.delivery)
+    await _persist(state)
+    await message.answer(
+        "🚚 <b>Крок 7 із 9. Доставка</b>\n\nОберіть один або кілька варіантів:",
+        reply_markup=delivery_kb(data.get("delivery_keys") or []),
+    )
+
+
+async def _ask_contact(message: Message, state: FSMContext):
+    await state.set_state(AdForm.contact)
+    await _persist(state)
+    await message.answer(
+        "👤 <b>Крок 8 із 9. Контакт продавця</b>\n\n"
+        "Показати ваш Telegram-профіль чи приховати контакт і приймати "
+        "повідомлення через бота?",
+        reply_markup=contact_kb(),
+    )
+
+
+async def _show_preview(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await state.set_state(AdForm.preview)
+    await _persist(state)
+    await message.answer(preview_text(data), reply_markup=preview_kb())
+
+
+async def _prompt_step(message: Message, state: FSMContext, step: str):
+    if step == "category":
+        await state.set_state(AdForm.category)
+        await message.answer("Оберіть категорію:", reply_markup=categories_kb())
+    elif step == "subcategory":
+        await _ask_subcategory_or_photos(message, state)
+    elif step == "photos":
+        await _ask_photos(message, state)
+    elif step == "title":
+        await _ask_title(message, state)
+    elif step == "description":
+        await _ask_description(message, state)
+    elif step == "price":
+        await _ask_price(message, state)
+    elif step == "price_value":
+        await state.set_state(AdForm.price_value)
+        await message.answer("Введіть ціну числом у гривнях:", reply_markup=cancel_kb())
+    elif step == "city":
+        await _ask_city(message, state)
+    elif step == "delivery":
+        await _ask_delivery(message, state)
+    elif step == "contact":
+        await _ask_contact(message, state)
+    else:
+        await _show_preview(message, state)
+
+
+def _ad_link(chat, message_id: int) -> str:
+    if getattr(chat, "username", None):
+        return f"https://t.me/{chat.username}/{message_id}"
+    internal = str(chat.id)
+    if internal.startswith("-100"):
+        internal = internal[4:]
+    elif internal.startswith("-"):
+        internal = internal[1:]
+    return f"https://t.me/c/{internal}/{message_id}"
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    if message.chat.type != "private" or not message.from_user:
+        return
+    await upsert_user(
+        message.from_user.id, message.from_user.username, message.from_user.full_name
+    )
+
+    parts = (message.text or "").split(maxsplit=1)
+    payload = parts[1].strip() if len(parts) > 1 else ""
+
+    if payload and "_" in payload:
+        raw_chat, raw_thread = payload.split("_", 1)
+        if raw_chat.lstrip("-").isdigit() and raw_thread.isdigit():
+            chat_id, thread_id = int(raw_chat), int(raw_thread)
+            topic = await get_topic(chat_id, thread_id)
+            category_key = topic["category_key"] if topic else None
+            if not category_key:
+                hard = (HARDCODED_TOPICS or {}).get(thread_id)
+                if hard and not is_ignored_topic(hard):
+                    category_key = hard
+            if not category_key:
+                await message.answer(
+                    "❌ Не бачу цю гілку в базі.\n"
+                    "Адміністратор має виконати /scan у боті."
+                )
+                return
+            await _start_new(
+                message, state,
+                category_key=category_key,
+                chat_id=chat_id,
+                thread_id=thread_id,
+            )
+            return
+
+    await message.answer(
+        "👋 Вітаю в <b>Барахолка України</b>!\n\n"
+        "Тут можна створити оголошення, і воно автоматично з'явиться "
+        "в потрібній темі групи.\n\nОберіть дію:",
+        reply_markup=main_menu(),
+    )
+
+
+@router.callback_query(F.data == "menu:home")
+async def menu_home(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    await state.clear()
+    await q.message.answer("🏠 Головне меню. Оберіть дію:", reply_markup=main_menu())
+
+
+@router.callback_query(F.data == "menu:rules")
+async def menu_rules(q: CallbackQuery):
+    await q.answer()
+    await q.message.answer(RULES_TEXT)
+
+
+@router.callback_query(F.data.in_({"menu:my", "menu:search", "menu:fav", "menu:notify"}))
+async def menu_soon(q: CallbackQuery):
+    await q.answer(STAGE_SOON, show_alert=True)
+
+
+@router.callback_query(F.data == "menu:new")
+async def menu_new(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    uid = q.from_user.id
+    draft = await get_draft(uid)
+    if draft:
+        await q.message.answer(
+            "У вас є незавершена чернетка. Продовжити її чи почати нове оголошення?",
+            reply_markup=draft_kb(),
+        )
+        return
+    await _start_new(q.message, state)
+
+
+@router.callback_query(F.data == "draft:new")
+async def draft_new(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    await delete_draft(q.from_user.id)
+    await _start_new(q.message, state)
+
+
+@router.callback_query(F.data == "draft:continue")
+async def draft_continue(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    draft = await get_draft(q.from_user.id)
+    if not draft:
+        await q.message.answer(
+            "Чернетку не знайдено. Оберіть дію:", reply_markup=main_menu()
+        )
+        return
+    await state.set_data(draft["data"])
+    await _prompt_step(q.message, state, draft["step"])
+
+
+@router.callback_query(F.data.startswith("cat:"))
+async def choose_category(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    data = await state.get_data()
+    if not data.get("user_id"):
+        await q.message.answer("Спочатку натисніть /start")
+        return
+    cat = q.data.split(":", 1)[1]
+    await state.update_data(category_key=cat)
+    await _ask_subcategory_or_photos(q.message, state)
+
+
+@router.callback_query(F.data.startswith("sub:"))
+async def choose_subcategory(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    data = await state.get_data()
+    cat = data.get("category_key")
+    try:
+        index = int(q.data.split(":", 1)[1])
+        title = subcategories(cat)[index]
+    except (ValueError, IndexError):
+        await q.message.answer("Не вдалося обрати підкатегорію.")
+        return
+    await state.update_data(subcategory=title)
+    await _ask_photos(q.message, state)
+
+
+@router.callback_query(F.data == "photos:clear")
+async def photos_clear(q: CallbackQuery, state: FSMContext):
+    await q.answer("Очищено")
+    await state.update_data(photos=[])
+    await q.message.answer("Фото очищено. Надішліть нові.", reply_markup=photos_kb(0))
+
+
+@router.callback_query(F.data == "photos:done")
+async def photos_done(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    data = await state.get_data()
+    if not data.get("photos"):
+        await q.message.answer(
+            "Можна додати фото або продовжити без них.",
+            reply_markup=photos_kb(0),
+        )
+        return
+    await _ask_title(q.message, state)
+
+
+@router.callback_query(F.data.startswith("price:"))
+async def choose_price(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    kind = q.data.split(":", 1)[1]
+    if kind == "fixed":
+        await state.set_state(AdForm.price_value)
+        await state.update_data(price_kind="fixed")
+        await _persist(state)
+        await q.message.answer(
+            "Введіть ціну числом у гривнях (напр. 15000):",
+            reply_markup=cancel_kb(),
+        )
+        return
+    await state.update_data(price_kind=kind, price_value=None)
+    data = await state.get_data()
+    if data.get("_edit"):
+        await state.update_data(_edit=False)
+        await _show_preview(q.message, state)
+    else:
+        await _ask_city(q.message, state)
+
+
+@router.callback_query(F.data.startswith("deliv:"))
+async def choose_delivery(q: CallbackQuery, state: FSMContext):
+    action = q.data.split(":", 1)[1]
+    data = await state.get_data()
+    keys = list(data.get("delivery_keys") or [])
+    if action == "done":
+        if not keys:
+            await q.answer("Оберіть хоча б один варіант", show_alert=True)
+            return
+        await q.answer()
+        await state.update_data(
+            delivery=[delivery_label(keys)], delivery_keys=keys
+        )
+        if data.get("_edit"):
+            await state.update_data(_edit=False)
+            await _show_preview(q.message, state)
+        else:
+            await _ask_contact(q.message, state)
+        return
+
+    if action in keys:
+        keys.remove(action)
+    else:
+        keys.append(action)
+    await state.update_data(delivery_keys=keys)
+    await q.answer()
+    await q.message.edit_reply_markup(reply_markup=delivery_kb(keys))
+
+
+@router.callback_query(F.data.startswith("contact:"))
+async def choose_contact(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    mode = q.data.split(":", 1)[1]
+    data = await state.get_data()
+    username = data.get("username") or ""
+    if mode == "username" and not username:
+        await q.answer(
+            "У вашому профілі немає @username. Оберіть «Через бота».",
+            show_alert=True,
+        )
+        return
+    await state.update_data(
+        contact_mode=mode,
+        contact_username=username if mode == "username" else "",
+        _edit=False,
+    )
+    await _show_preview(q.message, state)
+
+
+@router.callback_query(F.data == "preview:show")
+async def preview_show(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    await _show_preview(q.message, state)
+
+
+@router.callback_query(F.data == "preview:edit")
+async def preview_edit(q: CallbackQuery):
+    await q.answer()
+    await q.message.answer("Що змінити?", reply_markup=edit_fields_kb())
+
+
+@router.callback_query(F.data.startswith("edit:"))
+async def edit_field(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    field = q.data.split(":", 1)[1]
+    await state.update_data(_edit=True)
+    if field == "title":
+        await _ask_title(q.message, state)
+    elif field == "description":
+        await _ask_description(q.message, state)
+    elif field == "price":
+        await _ask_price(q.message, state)
+    elif field == "city":
+        await _ask_city(q.message, state)
+    elif field == "delivery":
+        await _ask_delivery(q.message, state)
+    elif field == "contact":
+        await _ask_contact(q.message, state)
+    elif field == "photos":
+        await _ask_photos(q.message, state)
+
+
+@router.callback_query(F.data == "wizard:back")
+async def wizard_back(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    data = await state.get_data()
+    step = ((await state.get_state()) or "").split(":")[-1]
+    prev = {
+        "subcategory": "category",
+        "photos": "subcategory" if subcategories(data.get("category_key")) else "category",
+        "title": "photos",
+        "description": "title",
+        "price": "description",
+        "price_value": "price",
+        "city": "price",
+        "delivery": "city",
+        "contact": "delivery",
+        "preview": "contact",
+    }.get(step, "category")
+    await _prompt_step(q.message, state, prev)
+
+
+@router.callback_query(F.data == "wizard:cancel")
+async def wizard_cancel(q: CallbackQuery, state: FSMContext):
+    await q.answer("Скасовано")
+    await state.clear()
+    await delete_draft(q.from_user.id)
+    await q.message.answer("❌ Створення скасовано.", reply_markup=main_menu())
+
+
+@router.callback_query(F.data.startswith("ad:contact:"))
+async def ad_contact(q: CallbackQuery):
+    await q.answer(
+        "🔒 Продавець обрав зв'язок через бота. Ця функція з'явиться на етапі 3.",
+        show_alert=True,
+    )
+
+
+@router.message(StateFilter(AdForm), Command("cancel"))
+async def cancel_command(message: Message, state: FSMContext):
+    await state.clear()
+    await delete_draft(message.from_user.id)
+    await message.answer("❌ Скасовано.", reply_markup=main_menu())
+
+
+@router.message(StateFilter(AdForm), F.text.lower().in_({"скасувати", "стоп", "відміна"}))
+async def cancel_word(message: Message, state: FSMContext):
+    await state.clear()
+    await delete_draft(message.from_user.id)
+    await message.answer("❌ Скасовано.", reply_markup=main_menu())
+
+
+async def _after_field(message: Message, state: FSMContext, next_step: str):
+    data = await state.get_data()
+    if data.get("_edit"):
+        await state.update_data(_edit=False)
+        await _show_preview(message, state)
+    else:
+        await _prompt_step(message, state, next_step)
+
+
+@router.message(StateFilter(AdForm.photos), F.photo)
+async def photo_input(message: Message, state: FSMContext):
+    data = await state.get_data()
+    photos = list(data.get("photos") or [])
+    if len(photos) >= MAX_PHOTOS:
+        await message.answer(
+            f"Максимум {MAX_PHOTOS} фото. Натисніть ✅ Далі.",
+            reply_markup=photos_kb(len(photos)),
+        )
+        return
+    photos.append(message.photo[-1].file_id)
+    await state.update_data(photos=photos)
+    await _persist(state)
+    if len(photos) == 1:
+        await message.answer(
+            f"📸 Додано 1/{MAX_PHOTOS}. Надішліть ще або натисніть ✅ Далі.",
+            reply_markup=photos_kb(len(photos)),
+        )
+
+
+@router.message(StateFilter(AdForm.photos))
+async def photo_not_photo(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await message.answer(
+        "📸 На цьому кроці надішліть фото (або натисніть ✅ Далі / ❌ Скасувати).",
+        reply_markup=photos_kb(len(data.get("photos") or [])),
+    )
+
+
+@router.message(StateFilter(AdForm.title), F.text)
+async def title_input(message: Message, state: FSMContext):
+    title = " ".join(message.text.split())
+    if not (3 <= len(title) <= 120):
+        await message.answer("Назва має бути від 3 до 120 символів. Спробуйте ще раз.")
+        return
+    await state.update_data(title=title)
+    await _after_field(message, state, "description")
+
+
+@router.message(StateFilter(AdForm.description), F.text)
+async def description_input(message: Message, state: FSMContext):
+    description = message.text.strip()
+    if not (10 <= len(description) <= 2000):
+        await message.answer("Опис має бути від 10 до 2000 символів. Спробуйте ще раз.")
+        return
+    await state.update_data(description=description)
+    await _after_field(message, state, "price")
+
+
+@router.message(StateFilter(AdForm.price_value), F.text)
+async def price_value_input(message: Message, state: FSMContext):
+    raw = message.text.replace(" ", "").replace("грн", "").replace("₴", "").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= 10 ** 9):
+        await message.answer("Введіть ціну числом, напр. 15000.")
+        return
+    await state.update_data(price_kind="fixed", price_value=int(raw))
+    await _after_field(message, state, "city")
+
+
+@router.message(StateFilter(AdForm.city), F.text)
+async def city_input(message: Message, state: FSMContext):
+    city = " ".join(message.text.split())
+    if not (2 <= len(city) <= 40):
+        await message.answer("Назва міста має бути від 2 до 40 символів.")
+        return
+    await state.update_data(city=city)
+    await _after_field(message, state, "delivery")
+
+
+# ---------------------------------------------------------------- публікація
+
+@router.callback_query(F.data == "preview:publish")
+async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
+    await q.answer()
+    data = await state.get_data()
+    if not data.get("title") or not data.get("city"):
+        await q.message.answer("Не вистачає даних. Заповніть оголошення ще раз.")
+        return
+
+    cat = data.get("category_key")
+    chat_ref = data.get("chat_id") or GROUP_CHAT_ID
+    if not chat_ref:
+        await q.message.answer(
+            "❌ Не налаштована група для публікації (GROUP_CHAT_ID)."
+        )
+        return
+
+    try:
+        chat = await bot.get_chat(chat_ref)
+    except Exception as e:
+        logger.warning("get_chat failed: %s", e)
+        await q.message.answer("❌ Не можу знайти групу для публікації.")
+        return
+
+    thread_id = data.get("thread_id")
+    if not thread_id:
+        topic = await find_topic_for_category(chat.id, cat)
+        if topic:
+            thread_id = topic["thread_id"]
+        else:
+            for hard_thread_id, hard_cat in (HARDCODED_TOPICS or {}).items():
+                if str(hard_cat).lower() == str(cat).lower():
+                    thread_id = int(hard_thread_id)
+                    break
+        if not thread_id:
+            await q.message.answer(
+                "❌ Для цієї категорії не знайдено тему в групі.\n"
+                "Адміністратор має налаштувати гілки: /scan → підказка."
+            )
+            return
+
+    ad_id = await create_ad(data)
+
+    username = data.get("username") or ""
+    contact_url = (
+        f"https://t.me/{username}"
+        if data.get("contact_mode") == "username" and username
+        else None
+    )
+    markup = ad_contact_kb(ad_id, contact_url)
+
+    full_text = build_ad_text(data)
+    photos = data.get("photos") or []
+    message_ids: list[int] = []
+
+    try:
+        if not photos:
+            msg = await bot.send_message(
+                chat.id, full_text, reply_markup=markup, message_thread_id=thread_id
+            )
+            message_ids.append(msg.message_id)
+        elif len(photos) == 1:
+            caption = full_text if len(full_text) <= 1024 else build_short_caption(data)
+            msg = await bot.send_photo(
+                chat.id,
+                photo=photos[0],
+                caption=caption,
+                reply_markup=markup,
+                message_thread_id=thread_id,
+            )
+            message_ids.append(msg.message_id)
+            if len(full_text) > 1024:
+                extra = await bot.send_message(
+                    chat.id, full_text, message_thread_id=thread_id
+                )
+                message_ids.append(extra.message_id)
+        else:
+            caption = full_text if len(full_text) <= 1024 else build_short_caption(data)
+            media = [
+                InputMediaPhoto(media=file_id, parse_mode="HTML") for file_id in photos
+            ]
+            media[0] = InputMediaPhoto(
+                media=photos[0], caption=caption, parse_mode="HTML"
+            )
+            sent = await bot.send_media_group(
+                chat.id, media=media, message_thread_id=thread_id
+            )
+            message_ids.extend(m.message_id for m in sent)
+            if len(full_text) > 1024:
+                extra = await bot.send_message(
+                    chat.id, full_text, message_thread_id=thread_id
+                )
+                message_ids.append(extra.message_id)
+            btn = await bot.send_message(
+                chat.id,
+                "💬 Зв'язатися з продавцем:",
+                reply_markup=markup,
+                message_thread_id=thread_id,
+            )
+            message_ids.append(btn.message_id)
+    except Exception as e:
+        logger.exception("publish failed: %s", e)
+        await delete_ad(ad_id)
+        await q.message.answer(
+            "❌ Не вдалося опублікувати. Перевірте, що бот адмін групи "
+            "і має право писати в цю тему."
+        )
+        return
+
+    await mark_ad_published(ad_id, chat.id, thread_id, message_ids)
+
+    prompt = prompts.pop((chat.id, thread_id), None)
+    if prompt:
+        try:
+            await bot.delete_message(chat.id, prompt["message_id"])
+        except Exception:
+            pass
+
+    link = _ad_link(chat, message_ids[0])
+    await state.clear()
+    await delete_draft(q.from_user.id)
+    await q.message.answer(
+        f"✅ <b>Оголошення опубліковано!</b>\n\n"
+        f"Категорія: {CATEGORY_TITLE.get(cat, cat)}\n"
+        f"<a href=\"{link}\">Відкрити в групі</a>",
+        reply_markup=main_menu(),
+        disable_web_page_preview=True,
+    )
+
+
+# ===========================================================================
+# 9. ГРУПА: ГІЛКИ, МОДЕРАЦІЯ, КОМАНДИ
+# ===========================================================================
+
+TOPIC_MAP: dict[int, str] = dict(HARDCODED_TOPICS)
+
+IGNORED_TOPIC_CATEGORIES = {
+    "правила", "загальне", "спілкування", "флуд", "offtop", "general",
+}
+
+# Групи, яким уже показали chat_id під час налаштування (щоб не спамити).
+_setup_notified: set[int] = set()
+
+
+async def _save_topic(chat_id: int, thread_id: int, name: str = "",
+                      category_key=None, keep_existing: bool = True):
+    """Зберігає одну гілку, не втрачаючи інші."""
+    rows = await get_topics(chat_id)
+    data: dict[int, dict] = {}
+    for r in rows:
+        tid = int(r["thread_id"])
+        data[tid] = {
+            "thread_id": tid,
+            "name": r["name"],
+            "category_key": r["category_key"],
+        }
+    item = data.setdefault(int(thread_id), {
+        "thread_id": int(thread_id), "name": "", "category_key": None,
+    })
+    if name:
+        item["name"] = name
+    if keep_existing:
+        if category_key:
+            item["category_key"] = category_key
+    else:
+        item["category_key"] = category_key
+    await replace_topics(chat_id, list(data.values()))
+
+
+async def _remove_topic(chat_id: int, thread_id: int):
+    rows = await get_topics(chat_id)
+    data = [
+        {"thread_id": r["thread_id"], "name": r["name"], "category_key": r["category_key"]}
+        for r in rows
+        if int(r["thread_id"]) != int(thread_id)
+    ]
+    await replace_topics(chat_id, data)
+
+
+async def scan_topics(bot: Bot, chat_ref):
+    """Підсіває TOPIC_MAP у базу і повертає (chat, rows)."""
+    chat = await bot.get_chat(chat_ref)
+
+    hard = dict(TOPIC_MAP)
+    hard.update(HARDCODED_TOPICS or {})
+
+    for thread_id, raw_cat in hard.items():
+        cat = (raw_cat or "").strip().lower()
+        name = CATEGORY_TITLE.get(cat, raw_cat)
+        category = None if cat in IGNORED_TOPIC_CATEGORIES else cat
+        await _save_topic(
+            chat.id, int(thread_id), name, category, keep_existing=False
+        )
+
+    rows = await get_topics(chat.id)
+    for row in rows:
+        logger.info(
+            "TOPIC chat=%s thread=%s name=%r cat=%s",
+            chat.id, row["thread_id"], row["name"], row["category_key"],
+        )
+    logger.info("TOPIC SCAN chat=%s topics=%s", chat.id, len(rows))
+    return chat, rows
+
+
+async def _learn_topic(message: Message, bot: Bot):
+    """Запам'ятовує гілку, у якій написано повідомлення.
+
+    - службове «тему створено/перейменовано» — беремо назву;
+    - адміністратор написав у гілці коротке слово-категорію
+      (напр. «техніка») — прив'язуємо гілку до цієї категорії.
+    """
+    chat = message.chat
+    thread_id = message.message_thread_id
+    if not thread_id:
+        return
+
+    name = ""
+    created = getattr(message, "forum_topic_created", None)
+    edited = getattr(message, "forum_topic_edited", None)
+    if created and created.name:
+        name = created.name
+    elif edited and edited.name:
+        name = edited.name
+
+    is_admin = (
+        bool(ADMIN_ID)
+        and message.from_user is not None
+        and message.from_user.id == ADMIN_ID
+    )
+
+    category = category_from_text(name) if name else None
+    typed_keyword = False
+    force_clear = False
+
+    if is_admin:
+        text = (message.text or message.caption or "").strip()
+        if text and len(text) <= 40:
+            low = " ".join(text.lower().split())
+            cat = _exact_category(text)
+            if not cat and (low in TOPIC_MAP.values() or low in IGNORED_TOPIC_CATEGORIES):
+                cat = low
+            if cat:
+                typed_keyword = True
+                if cat in IGNORED_TOPIC_CATEGORIES:
+                    category = None
+                    force_clear = True
+                else:
+                    category = cat
+                    if not name:
+                        name = CATEGORY_TITLE.get(cat, cat)
+
+    if not name and not category and not force_clear:
+        return
+
+    existing = await get_topic(chat.id, thread_id)
+    new_name = name or (existing["name"] if existing else "")
+    new_cat = None if force_clear else (
+        category or (existing["category_key"] if existing else None)
+    )
+    if existing and existing["name"] == new_name and existing["category_key"] == new_cat:
+        if typed_keyword:
+            await _confirm_topic(message, bot, thread_id, new_cat, ignored=force_clear)
+        return
+
+    await _save_topic(
+        chat.id, thread_id, new_name,
+        None if force_clear else category,
+        keep_existing=(category is None and not force_clear),
+    )
+    logger.info(
+        "TOPIC LEARN chat=%s thread=%s name=%r cat=%s",
+        chat.id, thread_id, new_name, new_cat,
+    )
+    if typed_keyword:
+        await _confirm_topic(message, bot, thread_id, new_cat, ignored=force_clear)
+
+
+async def _confirm_topic(message: Message, bot: Bot, thread_id: int, category_key,
+                         ignored: bool = False):
+    """Прибирає службове слово адміністратора і показує, що гілку збережено."""
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    label = "не модерувати" if ignored else _cat_label(category_key)
+    try:
+        await bot.send_message(
+            message.chat.id,
+            f"✅ Гілка налаштована: <b>{label}</b>\n"
+            f"thread_id: <code>{thread_id}</code>",
+            message_thread_id=thread_id,
+            disable_notification=True,
+        )
+    except Exception as e:
+        logger.warning(
+            "topic confirm failed chat=%s thread=%s: %s",
+            message.chat.id, thread_id, e,
+        )
+
+
+def _is_target_chat(chat) -> bool:
+    if not GROUP_CHAT_ID:
+        return False
+    if isinstance(GROUP_CHAT_ID, int):
+        return chat.id == GROUP_CHAT_ID
+    return (chat.username or "").lower() == str(GROUP_CHAT_ID).lstrip("@").lower()
+
+
+async def _show_setup_id(bot: Bot, message: Message):
+    """Поки група не налаштована — один раз показуємо її chat_id."""
+    chat = message.chat
+    if chat.id in _setup_notified:
+        return
+    _setup_notified.add(chat.id)
+    try:
+        await bot.send_message(
+            chat.id,
+            f"🔧 <b>Налаштування</b>\n\n"
+            f"chat_id цієї групи:\n<code>{chat.id}</code>\n\n"
+            f"Скопіюй число і надішли розробнику.",
+            message_thread_id=message.message_thread_id,
+        )
+    except Exception as e:
+        logger.warning("setup id failed chat=%s: %s", chat.id, e)
+
+
+# ---------------------------------------------------------------- команди
+
+def _is_admin(message: Message) -> bool:
+    return bool(ADMIN_ID) and bool(message.from_user) and message.from_user.id == ADMIN_ID
+
+
+@router.message(Command("version"))
+async def cmd_version(message: Message):
+    await message.answer(
+        f"🤖 <b>Барахолка v3</b>\n"
+        f"Версія: <code>{CODE_VERSION}</code>\n"
+        f"Група: <code>{GROUP_CHAT_ID}</code>\n"
+        f"Тестовий режим: <code>{'так' if TEST_MODE else 'ні'}</code>"
+    )
+
+
+@router.message(Command("chatid", "id", "topicid"))
+async def cmd_chatid(message: Message, bot: Bot):
+    lines = [f"chat_id: <code>{message.chat.id}</code>", f"type: {message.chat.type}"]
+    if message.chat.title:
+        lines.append(f"назва: {message.chat.title}")
+    if message.message_thread_id:
+        lines.append(f"thread_id: <code>{message.message_thread_id}</code>")
+    text = "\n".join(lines)
+    # Важливо: НЕ передавати message_thread_id у message.answer —
+    # aiogram додає його сам, і повторний аргумент спричиняє помилку.
+    try:
+        await message.answer(text)
+    except Exception as e:
+        logger.warning("chatid answer failed: %s", e)
+        try:
+            await bot.send_message(
+                message.chat.id, text,
+                message_thread_id=message.message_thread_id,
+            )
+        except Exception as e2:
+            logger.warning("chatid fallback failed: %s", e2)
+
+
+@router.message(Command("scan"))
+async def cmd_scan(message: Message, bot: Bot):
+    if not _is_admin(message):
+        return
+    if not GROUP_CHAT_ID:
+        await message.answer("❌ GROUP_CHAT_ID не заданий у змінних середовища.")
+        return
+    try:
+        chat, rows = await scan_topics(bot, GROUP_CHAT_ID)
+    except Exception as e:
+        await message.answer(
+            f"❌ Не вдалося просканувати: <code>{e}</code>\n\n"
+            "Бот має бути адміном групи з правом «Керувати темами»."
+        )
+        return
+
+    if not rows:
+        cats = ", ".join(c["key"] for c in CATEGORIES)
+        await message.answer(
+            "ℹ️ <b>Бот поки не знає жодної гілки.</b>\n\n"
+            "Telegram не показує боту список тем, тому гілки додаються вручну:\n"
+            "1. Зайди в кожну гілку групи.\n"
+            f"2. Напиши там назву категорії: <b>{cats}</b>.\n"
+            "3. Бот відповість «✅ Гілка налаштована».\n\n"
+            "Після цього знову відправ /scan."
+        )
+        return
+
+    mapped = [r for r in rows if r["category_key"]]
+    lines = "\n".join(
+        f"{r['thread_id']} — {r['name']} [{_cat_label(r['category_key'])}]"
+        for r in rows
+    )
+    await message.answer(
+        f"✅ Група <code>{chat.id}</code>: гілок {len(rows)}, "
+        f"з категорією {len(mapped)}.\n\n{lines}"
+    )
+
+
+@router.message(Command("map"))
+async def cmd_map(message: Message, bot: Bot):
+    """Ручна прив'язка: /map <thread_id> <категорія>."""
+    if not _is_admin(message):
+        return
+    if not GROUP_CHAT_ID:
+        await message.answer("❌ GROUP_CHAT_ID не заданий.")
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) != 3 or not parts[1].isdigit():
+        await message.answer(
+            "Використання: <code>/map thread_id категорія</code>\n"
+            "Наприклад: <code>/map 33 техніка</code>\n\n"
+            f"Категорії: {', '.join(c['key'] for c in CATEGORIES)}"
+        )
+        return
+    thread_id = int(parts[1])
+    raw = " ".join(parts[2].lower().split())
+    cat = _exact_category(raw)
+    if not cat and (raw in TOPIC_MAP.values() or raw in IGNORED_TOPIC_CATEGORIES):
+        cat = raw
+    if not cat:
+        available = sorted(set(list(CATEGORY_TITLE.keys()) + list(TOPIC_MAP.values())))
+        await message.answer(
+            f"❌ Невідома категорія. Доступні: {', '.join(available)}"
+        )
+        return
+    try:
+        chat = await bot.get_chat(GROUP_CHAT_ID)
+    except Exception as e:
+        await message.answer(f"❌ Не бачу групу: <code>{e}</code>")
+        return
+    ignored = cat in IGNORED_TOPIC_CATEGORIES
+    label = "не модерувати" if ignored else _cat_label(cat)
+    await _save_topic(
+        chat.id, thread_id, cat if ignored else label,
+        None if ignored else cat, keep_existing=False,
+    )
+    await message.answer(f"✅ Гілка <code>{thread_id}</code> → {label}")
+
+
+@router.message(Command("unmap"))
+async def cmd_unmap(message: Message, bot: Bot):
+    """Прибирає прив'язку гілки: /unmap <thread_id>."""
+    if not _is_admin(message):
+        return
+    if not GROUP_CHAT_ID:
+        await message.answer("❌ GROUP_CHAT_ID не заданий.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Використання: <code>/unmap thread_id</code>")
+        return
+    thread_id = int(parts[1])
+    chat = await bot.get_chat(GROUP_CHAT_ID)
+    await _remove_topic(chat.id, thread_id)
+    await message.answer(f"✅ Гілку <code>{thread_id}</code> прибрано з мапи.")
+
+
+@router.message(Command("topics"))
+async def cmd_topics(message: Message, bot: Bot):
+    if not _is_admin(message):
+        return
+    if not GROUP_CHAT_ID:
+        await message.answer("❌ GROUP_CHAT_ID не заданий.")
+        return
+    try:
+        chat = await bot.get_chat(GROUP_CHAT_ID)
+    except Exception as e:
+        await message.answer(f"❌ Не бачу групу: <code>{e}</code>")
+        return
+    rows = await get_topics(chat.id)
+    if not rows:
+        await message.answer("Мапа порожня. Виконайте /scan — там буде підказка.")
+        return
+    lines = "\n".join(
+        f"{row['thread_id']} — {row['name']} [{_cat_label(row['category_key'])}]"
+        for row in rows
+    )
+    await message.answer(f"📋 Гілки групи <code>{chat.id}</code>:\n{lines}")
+
+
+# ---------------------------------------------------------------- модерація
+
+@router.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    ~F.text.startswith("/"),
+)
+async def moderate_group(message: Message, bot: Bot):
+    chat = message.chat
+    if not GROUP_CHAT_ID:
+        await _show_setup_id(bot, message)
+        return
+
+    if not _is_target_chat(chat):
+        return
+
+    await _learn_topic(message, bot)
+
+    thread_id = message.message_thread_id
+    if not thread_id:
+        return
+
+    topic = await get_topic(chat.id, thread_id)
+    if not topic or not topic["category_key"]:
+        return
+
+    user = message.from_user
+    if not user or user.is_bot:
+        return
+
+    is_admin_user = bool(ADMIN_ID) and user.id == ADMIN_ID
+    if is_admin_user and not TEST_MODE:
+        return
+
+    if not is_admin_user:
+        try:
+            member = await bot.get_chat_member(chat.id, user.id)
+            if member.status in ("administrator", "creator"):
+                return
+        except Exception:
+            pass
+
+        try:
+            await bot.delete_message(chat.id, message.message_id)
+        except Exception as e:
+            logger.warning(
+                "delete failed chat=%s msg=%s: %s",
+                chat.id, message.message_id, e,
+            )
+            return
+
+    now_ts = time.monotonic()
+    key = (chat.id, thread_id)
+    last = prompts.get(key)
+    if last and now_ts - last["ts"] < PROMPT_COOLDOWN:
+        return
+
+    if last:
+        try:
+            await bot.delete_message(chat.id, last["message_id"])
+        except Exception:
+            pass
+
+    try:
+        prompt = await bot.send_message(
+            chat.id,
+            "🤖 <b>Хочете продати товар?</b>\n"
+            "Натисніть кнопку — і створимо оголошення в приватному чаті.",
+            reply_markup=prompt_kb(bot_username, chat.id, thread_id),
+            message_thread_id=thread_id,
+            disable_notification=True,
+        )
+        prompts[key] = {"message_id": prompt.message_id, "ts": now_ts}
+    except Exception as e:
+        logger.warning("prompt failed chat=%s thread=%s: %s", chat.id, thread_id, e)
+
+
+# ===========================================================================
+# 10. ЗАПУСК
+# ===========================================================================
+
+class UpdateLogger(BaseMiddleware):
+    """Пише в лог, з якого чату прийшло повідомлення (для налаштування ID)."""
+
+    async def __call__(self, handler, event, data):
+        try:
+            msg = getattr(event, "message", None) or getattr(event, "edited_message", None)
+            if msg is not None:
+                logger.info(
+                    "UPDATE chat=%s type=%s title=%r thread=%s from=%s text=%r",
+                    msg.chat.id,
+                    msg.chat.type,
+                    msg.chat.title,
+                    msg.message_thread_id,
+                    msg.from_user.id if msg.from_user else None,
+                    (msg.text or msg.caption or "")[:80],
+                )
+            else:
+                cq = getattr(event, "callback_query", None)
+                if cq is not None:
+                    logger.info(
+                        "CALLBACK chat=%s data=%r from=%s",
+                        cq.message.chat.id if cq.message else None,
+                        cq.data,
+                        cq.from_user.id if cq.from_user else None,
+                    )
+        except Exception:
+            pass
+        return await handler(event, data)
+
+
+async def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    )
+
+    if not BOT_TOKEN:
+        logger.error(
+            "TOKEN не заданий. Додайте змінну TOKEN у Railway (токен від @BotFather)."
+        )
+        sys.exit(1)
+
+    global bot_username
+
+    await init_db()
+
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    me = await bot.get_me()
+    bot_username = me.username or ""
+    logger.info(
+        "Bot @%s (id=%s) started, version=%s, test_mode=%s",
+        bot_username, me.id, CODE_VERSION, TEST_MODE,
+    )
+    logger.info("DB_PATH=%s", DB_PATH)
+
+    if GROUP_CHAT_ID:
+        try:
+            chat, rows = await scan_topics(bot, GROUP_CHAT_ID)
+            mapped = sum(1 for row in rows if row["category_key"])
+            logger.info(
+                "Startup scan: chat=%s topics=%s mapped=%s", chat.id, len(rows), mapped
+            )
+        except Exception as e:
+            logger.warning("Startup scan failed: %s", e)
+    else:
+        logger.warning("GROUP_CHAT_ID не заданий — публікація і модерація вимкнені")
+
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.update.outer_middleware(UpdateLogger())
+    dp.include_router(router)
+
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="Головне меню"),
+            BotCommand(command="cancel", description="Скасувати створення"),
+            BotCommand(command="version", description="Версія бота"),
+        ]
+    )
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Stopped")
