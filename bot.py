@@ -101,7 +101,7 @@ AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
 # Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v3-single"
+CODE_VERSION = "v3-single-4"
 
 
 # ===========================================================================
@@ -321,7 +321,7 @@ def preview_text(data: dict) -> str:
 RULES_TEXT = (
     "ℹ️ <b>Правила та допомога</b>\n\n"
     "1. Оголошення публікуються тільки через бота.\n"
-    "2. Прямі повідомлення в тематичних гілках видаляються.\n"
+    "2. У тематичних гілках можуть писати лише адміністратори та бот.\n"
     "3. Заборонені шахрайство, зброя, наркотики та інші незаконні товари.\n"
     "4. До 10 фото на оголошення.\n"
     "5. Оголошення активне 30 днів.\n\n"
@@ -515,7 +515,16 @@ def ad_contact_kb(ad_id: int, url: str | None) -> InlineKeyboardMarkup:
         button = InlineKeyboardButton(
             text="💬 Написати через бота", callback_data=f"ad:contact:{ad_id}"
         )
-    return InlineKeyboardMarkup(inline_keyboard=[[button]])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [button],
+            [
+                InlineKeyboardButton(
+                    text="❤️ В обране", callback_data=f"fav:add:{ad_id}"
+                )
+            ],
+        ]
+    )
 
 
 def prompt_kb(bot_username: str, chat_id: int, thread_id: int) -> InlineKeyboardMarkup:
@@ -782,11 +791,67 @@ async def mark_ad_published(ad_id: int, chat_id: int, thread_id: int, message_id
         await conn.commit()
 
 
+async def get_ad(ad_id: int):
+    async with _connect() as conn:
+        cur = await conn.execute("SELECT * FROM ads WHERE id=?", (ad_id,))
+        return await cur.fetchone()
+
+
+async def get_user_ads(user_id: int, limit: int = 20):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM ads WHERE user_id=? AND status='active' "
+            "ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        )
+        return await cur.fetchall()
+
+
 async def delete_ad(ad_id: int):
     async with _connect() as conn:
         await conn.execute("DELETE FROM ad_photos WHERE ad_id=?", (ad_id,))
+        await conn.execute("DELETE FROM favorites WHERE ad_id=?", (ad_id,))
         await conn.execute("DELETE FROM ads WHERE id=?", (ad_id,))
         await conn.commit()
+
+
+async def add_favorite(user_id: int, ad_id: int):
+    async with _connect() as conn:
+        await conn.execute(
+            "INSERT OR IGNORE INTO favorites (user_id, ad_id, created_at) "
+            "VALUES (?, ?, ?)",
+            (user_id, ad_id, now()),
+        )
+        await conn.commit()
+
+
+async def remove_favorite(user_id: int, ad_id: int):
+    async with _connect() as conn:
+        await conn.execute(
+            "DELETE FROM favorites WHERE user_id=? AND ad_id=?",
+            (user_id, ad_id),
+        )
+        await conn.commit()
+
+
+async def is_favorite(user_id: int, ad_id: int) -> bool:
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT 1 FROM favorites WHERE user_id=? AND ad_id=?",
+            (user_id, ad_id),
+        )
+        return await cur.fetchone() is not None
+
+
+async def get_user_favorites(user_id: int, limit: int = 20):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT a.* FROM favorites f JOIN ads a ON a.id = f.ad_id "
+            "WHERE f.user_id=? AND a.status='active' "
+            "ORDER BY f.created_at DESC LIMIT ?",
+            (user_id, limit),
+        )
+        return await cur.fetchall()
 
 
 async def save_draft(user_id: int, step: str, data: dict):
@@ -1063,9 +1128,159 @@ async def menu_rules(q: CallbackQuery):
     await q.message.answer(RULES_TEXT)
 
 
-@router.callback_query(F.data.in_({"menu:my", "menu:search", "menu:fav", "menu:notify"}))
+@router.callback_query(F.data.in_({"menu:search", "menu:notify"}))
 async def menu_soon(q: CallbackQuery):
     await q.answer(STAGE_SOON, show_alert=True)
+
+
+def _ad_public_link(chat_id, group_message_ids) -> str | None:
+    """Посилання на повідомлення оголошення в групі."""
+    if not chat_id or not group_message_ids:
+        return None
+    try:
+        mids = json.loads(group_message_ids)
+    except Exception:
+        return None
+    if not mids:
+        return None
+    internal = str(chat_id)
+    if internal.startswith("-100"):
+        internal = internal[4:]
+    elif internal.startswith("-"):
+        internal = internal[1:]
+    return f"https://t.me/c/{internal}/{mids[0]}"
+
+
+async def _ads_view(user_id: int, favorites: bool = False):
+    """Текст і кнопки для «Мої оголошення» або «Обране»."""
+    ads = await (get_user_favorites(user_id) if favorites else get_user_ads(user_id))
+    title = "❤️ <b>Обране</b>" if favorites else "📦 <b>Мої оголошення</b>"
+
+    if not ads:
+        text = (
+            "❤️ У вас поки немає обраного.\n\n"
+            "Натисніть «❤️ В обране» під оголошенням у групі."
+            if favorites
+            else "📦 У вас поки немає активних оголошень."
+        )
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="➕ Подати оголошення", callback_data="menu:new")],
+                [InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")],
+            ]
+        )
+        return text, markup
+
+    lines = [title, ""]
+    rows = []
+    for index, ad in enumerate(ads, 1):
+        price = price_text(ad["price_kind"], ad["price_value"])
+        city = escape(ad["city"] or "")
+        line = f"{index}. <b>{escape(ad['title'] or '')}</b> — {price}"
+        if city:
+            line += f" — {city}"
+        lines.append(line)
+
+        row = []
+        link = _ad_public_link(ad["chat_id"], ad["group_message_ids"])
+        if link:
+            row.append(InlineKeyboardButton(text=f"🔗 №{index}", url=link))
+        if favorites:
+            row.append(
+                InlineKeyboardButton(
+                    text=f"💔 №{index}", callback_data=f"fav:del:{ad['id']}"
+                )
+            )
+        else:
+            row.append(
+                InlineKeyboardButton(
+                    text=f"🗑 №{index}", callback_data=f"ad:del:{ad['id']}"
+                )
+            )
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_ads(message: Message, user_id: int,
+                    favorites: bool = False, edit: bool = False):
+    text, markup = await _ads_view(user_id, favorites)
+    if edit:
+        try:
+            await message.edit_text(text, reply_markup=markup)
+            return
+        except Exception:
+            pass
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "menu:my")
+async def menu_my(q: CallbackQuery):
+    await q.answer()
+    await _show_ads(q.message, q.from_user.id, favorites=False)
+
+
+@router.callback_query(F.data == "menu:fav")
+async def menu_fav(q: CallbackQuery):
+    await q.answer()
+    await _show_ads(q.message, q.from_user.id, favorites=True)
+
+
+@router.callback_query(F.data.startswith("ad:del:"))
+async def ad_delete(q: CallbackQuery, bot: Bot):
+    try:
+        ad_id = int(q.data.split(":", 2)[2])
+    except (IndexError, ValueError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+
+    ad = await get_ad(ad_id)
+    if not ad or ad["user_id"] != q.from_user.id:
+        await q.answer("Це не ваше оголошення.", show_alert=True)
+        return
+
+    try:
+        mids = json.loads(ad["group_message_ids"] or "[]")
+    except Exception:
+        mids = []
+    for mid in mids:
+        try:
+            await bot.delete_message(ad["chat_id"], int(mid))
+        except Exception:
+            pass
+
+    await delete_ad(ad_id)
+    await q.answer("🗑 Оголошення видалено")
+    await _show_ads(q.message, q.from_user.id, favorites=False, edit=True)
+
+
+@router.callback_query(F.data.startswith("fav:add:"))
+async def fav_add(q: CallbackQuery):
+    try:
+        ad_id = int(q.data.split(":", 2)[2])
+    except (IndexError, ValueError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+    if not await get_ad(ad_id):
+        await q.answer("Оголошення не знайдено.", show_alert=True)
+        return
+    if await is_favorite(q.from_user.id, ad_id):
+        await q.answer("Вже в обраному ❤️")
+        return
+    await add_favorite(q.from_user.id, ad_id)
+    await q.answer("❤️ Додано в обране")
+
+
+@router.callback_query(F.data.startswith("fav:del:"))
+async def fav_del(q: CallbackQuery):
+    try:
+        ad_id = int(q.data.split(":", 2)[2])
+    except (IndexError, ValueError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+    await remove_favorite(q.from_user.id, ad_id)
+    await q.answer("Прибрано з обраного")
+    await _show_ads(q.message, q.from_user.id, favorites=True, edit=True)
 
 
 @router.callback_query(F.data == "menu:new")
@@ -1139,13 +1354,8 @@ async def photos_clear(q: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "photos:done")
 async def photos_done(q: CallbackQuery, state: FSMContext):
     await q.answer()
-    data = await state.get_data()
-    if not data.get("photos"):
-        await q.message.answer(
-            "Можна додати фото або продовжити без них.",
-            reply_markup=photos_kb(0),
-        )
-        return
+    # Фото необов'язкові: «Далі» завжди веде до наступного кроку,
+    # навіть якщо користувач не додав жодного фото.
     await _ask_title(q.message, state)
 
 
@@ -1843,6 +2053,79 @@ async def cmd_unmap(message: Message, bot: Bot):
     chat = await bot.get_chat(GROUP_CHAT_ID)
     await _remove_topic(chat.id, thread_id)
     await message.answer(f"✅ Гілку <code>{thread_id}</code> прибрано з мапи.")
+
+
+async def _set_topics_closed(bot: Bot, chat_id: int, closed: bool):
+    """Закриває або відкриває всі відомі тематичні гілки.
+
+    У закритій гілці писати можуть лише адміністратори та бот.
+    Загальний чат (thread_id=None) не чіпаємо — він завжди відкритий.
+    """
+    rows = await get_topics(chat_id)
+    done, failed = [], []
+    for row in rows:
+        tid = int(row["thread_id"])
+        try:
+            if closed:
+                await bot.close_forum_topic(
+                    chat_id=chat_id, message_thread_id=tid
+                )
+            else:
+                await bot.reopen_forum_topic(
+                    chat_id=chat_id, message_thread_id=tid
+                )
+            done.append(tid)
+        except Exception as e:
+            failed.append(f"{tid} ({e})")
+    return done, failed
+
+
+@router.message(Command("lock"))
+async def cmd_lock(message: Message, bot: Bot):
+    """Закриває всі тематичні гілки: писати зможуть лише адміни й бот."""
+    if not _is_admin(message):
+        return
+    if not GROUP_CHAT_ID:
+        await message.answer("❌ GROUP_CHAT_ID не заданий.")
+        return
+    try:
+        chat = await bot.get_chat(GROUP_CHAT_ID)
+    except Exception as e:
+        await message.answer(f"❌ Не бачу групу: <code>{e}</code>")
+        return
+    done, failed = await _set_topics_closed(bot, chat.id, closed=True)
+    text = (
+        "🔒 <b>Тематичні гілки закрито</b>\n\n"
+        f"Закрито: {', '.join(map(str, done)) or '—'}\n"
+        "Писати в них можуть лише адміністратори та бот.\n"
+        "Загальний чат залишився відкритим."
+    )
+    if failed:
+        text += "\n\n⚠️ Не вдалося: " + "; ".join(failed[:5])
+    await message.answer(text)
+
+
+@router.message(Command("unlock"))
+async def cmd_unlock(message: Message, bot: Bot):
+    """Відкриває тематичні гілки для всіх."""
+    if not _is_admin(message):
+        return
+    if not GROUP_CHAT_ID:
+        await message.answer("❌ GROUP_CHAT_ID не заданий.")
+        return
+    try:
+        chat = await bot.get_chat(GROUP_CHAT_ID)
+    except Exception as e:
+        await message.answer(f"❌ Не бачу групу: <code>{e}</code>")
+        return
+    done, failed = await _set_topics_closed(bot, chat.id, closed=False)
+    text = (
+        "🔓 <b>Тематичні гілки відкрито</b>\n\n"
+        f"Відкрито: {', '.join(map(str, done)) or '—'}"
+    )
+    if failed:
+        text += "\n\n⚠️ Не вдалося: " + "; ".join(failed[:5])
+    await message.answer(text)
 
 
 @router.message(Command("topics"))
