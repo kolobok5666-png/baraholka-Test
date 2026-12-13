@@ -21,7 +21,7 @@ import os
 import sys
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
 
 import aiosqlite
@@ -101,7 +101,7 @@ AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
 # Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v3-single-5"
+CODE_VERSION = "v3-single-8"
 
 
 # ===========================================================================
@@ -263,6 +263,27 @@ def price_text(kind: str | None, value: int | None) -> str:
     return "Договірна"
 
 
+def _parse_dt(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _fmt_dt(value) -> str:
+    dt = _parse_dt(value)
+    return dt.strftime("%d.%m.%Y %H:%M") if dt else "—"
+
+
+def _days_left(value) -> int | None:
+    dt = _parse_dt(value)
+    if not dt:
+        return None
+    return max(0, (dt - datetime.now()).days)
+
+
 def seller_text(contact_mode: str | None, username: str | None,
                 full_name: str | None) -> str:
     if contact_mode == "username" and username:
@@ -328,7 +349,26 @@ RULES_TEXT = (
     "Якщо щось не працює — напишіть адміністратору групи."
 )
 
-STAGE_SOON = "🚧 Цей розділ з'явиться на наступному етапі розробки."
+WELCOME_TEXT = (
+    "👋 Вітаю в <b>Барахолка України</b>!\n\n"
+    "Оберіть, що хочете зробити:\n"
+    "➕ <b>Створити оголошення</b> — розмістити товар\n"
+    "📦 <b>Мої оголошення</b> — переглянути або видалити\n"
+    "🔎 <b>Пошук товарів</b> — знайти потрібне\n"
+    "❤️ <b>Обране</b> — збережені оголошення\n"
+    "🔔 <b>Сповіщення</b> — нові товари в категоріях\n"
+    "ℹ️ <b>Правила та допомога</b>"
+)
+
+NOTIFY_TEXT = (
+    "🔔 <b>Сповіщення про нові оголошення</b>\n\n"
+    "Натисніть на категорію, щоб увімкнути або вимкнути її.\n"
+    "✅ — увімкнено, ⬜ — вимкнено.\n\n"
+    "Коли в обраній категорії з'явиться нове оголошення, "
+    "бот надішле вам повідомлення."
+)
+
+
 
 
 # ===========================================================================
@@ -338,7 +378,7 @@ STAGE_SOON = "🚧 Цей розділ з'явиться на наступном
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="➕ Подати оголошення", callback_data="menu:new")],
+            [InlineKeyboardButton(text="➕ Створити оголошення", callback_data="menu:new")],
             [
                 InlineKeyboardButton(text="📦 Мої оголошення", callback_data="menu:my"),
                 InlineKeyboardButton(text="🔎 Пошук товарів", callback_data="menu:search"),
@@ -508,9 +548,32 @@ def cancel_kb() -> InlineKeyboardMarkup:
     )
 
 
+def notifications_kb(subscribed: set[str]) -> InlineKeyboardMarkup:
+    """Кнопки категорій з позначкою ✅/⬜ для підписки на новини."""
+    rows = []
+    for cat in available_categories(HARDCODED_TOPICS):
+        mark = "✅ " if cat["key"] in subscribed else "⬜ "
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=mark + cat["title"], callback_data=f"notif:{cat['key']}"
+                )
+            ]
+        )
+    rows.append(
+        [InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def ad_contact_kb(ad_id: int, url: str | None) -> InlineKeyboardMarkup:
     if url:
         button = InlineKeyboardButton(text="💬 Написати продавцю", url=url)
+    elif bot_username:
+        # Продавець приховав контакт: ведемо покупця в приватний чат
+        # з ботом, де він напишеться продавцю через бота.
+        link = f"https://t.me/{bot_username}?start=contact_{ad_id}"
+        button = InlineKeyboardButton(text="💬 Написати через бота", url=link)
     else:
         button = InlineKeyboardButton(
             text="💬 Написати через бота", callback_data=f"ad:contact:{ad_id}"
@@ -521,6 +584,42 @@ def ad_contact_kb(ad_id: int, url: str | None) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text="❤️ В обране", callback_data=f"fav:add:{ad_id}"
+                )
+            ],
+        ]
+    )
+
+
+def ad_edit_kb(ad_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📦 Назва", callback_data=f"adef:{ad_id}:title"
+                ),
+                InlineKeyboardButton(
+                    text="📝 Опис", callback_data=f"adef:{ad_id}:description"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💰 Ціна", callback_data=f"adef:{ad_id}:price"
+                ),
+                InlineKeyboardButton(
+                    text="📍 Місто", callback_data=f"adef:{ad_id}:city"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🚚 Доставка", callback_data=f"adef:{ad_id}:delivery"
+                ),
+                InlineKeyboardButton(
+                    text="👤 Контакт", callback_data=f"adef:{ad_id}:contact"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ До моїх оголошень", callback_data="menu:my"
                 )
             ],
         ]
@@ -552,6 +651,29 @@ class AdForm(StatesGroup):
     delivery = State()
     contact = State()
     preview = State()
+
+
+class ContactForm(StatesGroup):
+    """Написання повідомлення продавцю або відповіді покупцю."""
+
+    compose = State()
+
+
+class SearchForm(StatesGroup):
+    """Очікування пошукового запиту."""
+
+    query = State()
+
+
+class AdEditForm(StatesGroup):
+    """Редагування вже опублікованого оголошення."""
+
+    title = State()
+    description = State()
+    city = State()
+    price = State()
+    price_value = State()
+    delivery = State()
 
 
 # ===========================================================================
@@ -638,6 +760,13 @@ CREATE TABLE IF NOT EXISTS favorites (
     PRIMARY KEY (user_id, ad_id)
 );
 
+CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id INTEGER NOT NULL,
+    category_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, category_key)
+);
+
 CREATE TABLE IF NOT EXISTS admin_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     admin_id INTEGER,
@@ -651,6 +780,7 @@ CREATE INDEX IF NOT EXISTS idx_ads_status ON ads(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_ads_published ON ads(chat_id, thread_id);
 CREATE INDEX IF NOT EXISTS idx_topics_cat ON topics(chat_id, category_key);
 CREATE INDEX IF NOT EXISTS idx_fav_user ON favorites(user_id);
+CREATE INDEX IF NOT EXISTS idx_subs_cat ON subscriptions(category_key);
 """
 
 
@@ -782,11 +912,55 @@ async def create_ad(data: dict) -> int:
 
 
 async def mark_ad_published(ad_id: int, chat_id: int, thread_id: int, message_ids):
+    published = datetime.now()
+    expires = published + timedelta(days=AD_TTL_DAYS)
     async with _connect() as conn:
         await conn.execute(
             "UPDATE ads SET status='active', chat_id=?, thread_id=?, "
-            "group_message_ids=?, published_at=?, updated_at=? WHERE id=?",
-            (chat_id, thread_id, json.dumps(message_ids), now(), now(), ad_id),
+            "group_message_ids=?, published_at=?, expires_at=?, updated_at=? "
+            "WHERE id=?",
+            (
+                chat_id,
+                thread_id,
+                json.dumps(message_ids),
+                published.isoformat(timespec="seconds"),
+                expires.isoformat(timespec="seconds"),
+                now(),
+                ad_id,
+            ),
+        )
+        await conn.commit()
+
+
+async def update_ad_messages(ad_id: int, message_ids):
+    """Оновлює id повідомлень у групі, не змінюючи дату публікації."""
+    async with _connect() as conn:
+        await conn.execute(
+            "UPDATE ads SET group_message_ids=?, updated_at=? WHERE id=?",
+            (json.dumps(message_ids), now(), ad_id),
+        )
+        await conn.commit()
+
+
+EDITABLE_AD_FIELDS = {
+    "title",
+    "description",
+    "price_kind",
+    "price_value",
+    "city",
+    "delivery",
+    "contact_mode",
+    "contact_username",
+}
+
+
+async def update_ad_field(ad_id: int, field: str, value):
+    if field not in EDITABLE_AD_FIELDS:
+        raise ValueError(f"Field {field!r} is not editable")
+    async with _connect() as conn:
+        await conn.execute(
+            f"UPDATE ads SET {field}=?, updated_at=? WHERE id=?",
+            (value, now(), ad_id),
         )
         await conn.commit()
 
@@ -797,20 +971,50 @@ async def get_ad(ad_id: int):
         return await cur.fetchone()
 
 
-async def get_user_ads(user_id: int, limit: int = 20):
+async def get_ad_photos(ad_id: int) -> list[str]:
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT file_id FROM ad_photos WHERE ad_id=? ORDER BY position",
+            (ad_id,),
+        )
+        rows = await cur.fetchall()
+        return [row["file_id"] for row in rows]
+
+
+async def get_user_ads(user_id: int, limit: int = 100):
     async with _connect() as conn:
         cur = await conn.execute(
             "SELECT * FROM ads WHERE user_id=? AND status='active' "
+            "AND (expires_at IS NULL OR expires_at >= ?) "
             "ORDER BY id DESC LIMIT ?",
-            (user_id, limit),
+            (user_id, now(), limit),
         )
         return await cur.fetchall()
+
+
+async def get_expired_ads(limit: int = 50):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM ads WHERE status='active' AND expires_at IS NOT NULL "
+            "AND expires_at < ? ORDER BY id LIMIT ?",
+            (now(), limit),
+        )
+        return await cur.fetchall()
+
+
+async def mark_ad_expired(ad_id: int):
+    async with _connect() as conn:
+        await conn.execute(
+            "UPDATE ads SET status='expired', updated_at=? WHERE id=?",
+            (now(), ad_id),
+        )
+        await conn.commit()
 
 
 async def fix_ads_owner(old_user_id: int, new_user_id: int) -> int:
     """Виправляє старі оголошення, створені від імені бота.
 
-    Через помилку в майстрі (натиснута кнопка «Подати оголошення»)
+    Через помилку в майстрі (натиснута кнопка «Створити оголошення»)
     оголошення зберігалися з user_id бота. Повертаємо їх адміністратору,
     щоб вони з'явилися в «Моїх оголошеннях» і їх можна було видалити.
     """
@@ -864,7 +1068,7 @@ async def is_favorite(user_id: int, ad_id: int) -> bool:
         return await cur.fetchone() is not None
 
 
-async def get_user_favorites(user_id: int, limit: int = 20):
+async def get_user_favorites(user_id: int, limit: int = 100):
     async with _connect() as conn:
         cur = await conn.execute(
             "SELECT a.* FROM favorites f JOIN ads a ON a.id = f.ad_id "
@@ -873,6 +1077,85 @@ async def get_user_favorites(user_id: int, limit: int = 20):
             (user_id, limit),
         )
         return await cur.fetchall()
+
+
+async def search_ads(query: str, limit: int = 20):
+    """Пошук активних оголошень за назвою/описом/містом.
+
+    Фільтруємо в Python, бо SQLite LOWER() не працює з кирилицею.
+    """
+    needle = " ".join((query or "").lower().split())
+    if not needle:
+        return []
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM ads WHERE status='active' "
+            "AND (expires_at IS NULL OR expires_at >= ?) "
+            "ORDER BY id DESC LIMIT 500",
+            (now(),),
+        )
+        rows = await cur.fetchall()
+
+    found = []
+    for ad in rows:
+        haystack = " ".join(
+            [
+                ad["title"] or "",
+                ad["description"] or "",
+                ad["city"] or "",
+                ad["subcategory"] or "",
+                ad["category_key"] or "",
+                CATEGORY_TITLE.get(ad["category_key"] or "", ""),
+            ]
+        ).lower()
+        if needle in haystack:
+            found.append(ad)
+            if len(found) >= limit:
+                break
+    return found
+
+
+async def get_subscriptions(user_id: int) -> set[str]:
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT category_key FROM subscriptions WHERE user_id=?",
+            (user_id,),
+        )
+        rows = await cur.fetchall()
+        return {row["category_key"] for row in rows}
+
+
+async def toggle_subscription(user_id: int, category_key: str) -> bool:
+    """Повертає True, якщо підписку увімкнено."""
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT 1 FROM subscriptions WHERE user_id=? AND category_key=?",
+            (user_id, category_key),
+        )
+        exists = await cur.fetchone() is not None
+        if exists:
+            await conn.execute(
+                "DELETE FROM subscriptions WHERE user_id=? AND category_key=?",
+                (user_id, category_key),
+            )
+        else:
+            await conn.execute(
+                "INSERT INTO subscriptions (user_id, category_key, created_at) "
+                "VALUES (?, ?, ?)",
+                (user_id, category_key, now()),
+            )
+        await conn.commit()
+        return not exists
+
+
+async def get_subscribers(category_key: str) -> list[int]:
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT user_id FROM subscriptions WHERE category_key=?",
+            (category_key,),
+        )
+        rows = await cur.fetchall()
+        return [int(row["user_id"]) for row in rows]
 
 
 async def save_draft(user_id: int, step: str, data: dict):
@@ -1100,6 +1383,74 @@ def _ad_link(chat, message_id: int) -> str:
     return f"https://t.me/c/{internal}/{message_id}"
 
 
+def _user_label(user) -> str:
+    """Як показати відправника в повідомленні іншій стороні."""
+    if user is None:
+        return "користувач"
+    if user.username:
+        return f"@{user.username}"
+    if user.full_name:
+        return escape(user.full_name)
+    return f"користувач {user.id}"
+
+
+def _reply_kb(ad_id: int, sender_id: int, for_seller: bool) -> InlineKeyboardMarkup:
+    label = "↩️ Відповісти покупцю" if for_seller else "↩️ Відповісти продавцю"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"relay:{ad_id}:{sender_id}",
+                )
+            ]
+        ]
+    )
+
+
+def _contact_prompt(ad) -> str:
+    return (
+        "💬 <b>Написати продавцю</b>\n\n"
+        f"Оголошення: <b>{escape(ad['title'] or '')}</b>\n\n"
+        "Напишіть повідомлення одним текстом — бот передасть його "
+        "продавцю, а відповідь надішле вам сюди.\n\n"
+        "Натисніть /cancel, щоб скасувати."
+    )
+
+
+async def _start_contact(message: Message, state: FSMContext, ad_id: int):
+    """Початок діалогу «покупець → продавець» через бота."""
+    ad = await get_ad(ad_id)
+    if not ad:
+        await message.answer("❌ Оголошення не знайдено.")
+        return
+    if ad["status"] != "active":
+        await message.answer("❌ Це оголошення вже неактивне.")
+        return
+    if int(ad["user_id"]) == message.from_user.id:
+        await message.answer("Це ваше оголошення — написати самому собі не можна 🙂")
+        return
+    if (ad["contact_mode"] or "") != "bot":
+        uname = ad["contact_username"] or ""
+        if uname:
+            await message.answer(
+                f"У продавця відкритий профіль: https://t.me/{uname}"
+            )
+        else:
+            await message.answer("Продавець не залишив контакту для зв'язку.")
+        return
+
+    await state.set_state(ContactForm.compose)
+    await state.set_data(
+        {
+            "contact_ad_id": int(ad["id"]),
+            "contact_to": int(ad["user_id"]),
+            "contact_role": "buyer",
+        }
+    )
+    await message.answer(_contact_prompt(ad), reply_markup=cancel_kb())
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     if message.chat.type != "private" or not message.from_user:
@@ -1110,6 +1461,13 @@ async def cmd_start(message: Message, state: FSMContext):
 
     parts = (message.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
+
+    # «Написати через бота»: https://t.me/bot?start=contact_123
+    if payload.startswith("contact_"):
+        raw_id = payload.split("_", 1)[1]
+        if raw_id.isdigit():
+            await _start_contact(message, state, int(raw_id))
+            return
 
     if payload and "_" in payload:
         raw_chat, raw_thread = payload.split("_", 1)
@@ -1135,12 +1493,8 @@ async def cmd_start(message: Message, state: FSMContext):
             )
             return
 
-    await message.answer(
-        "👋 Вітаю в <b>Барахолка України</b>!\n\n"
-        "Тут можна створити оголошення, і воно автоматично з'явиться "
-        "в потрібній темі групи.\n\nОберіть дію:",
-        reply_markup=main_menu(),
-    )
+    await state.clear()
+    await message.answer(WELCOME_TEXT, reply_markup=main_menu())
 
 
 @router.callback_query(F.data == "menu:home")
@@ -1156,9 +1510,46 @@ async def menu_rules(q: CallbackQuery):
     await q.message.answer(RULES_TEXT)
 
 
-@router.callback_query(F.data.in_({"menu:search", "menu:notify"}))
-async def menu_soon(q: CallbackQuery):
-    await q.answer(STAGE_SOON, show_alert=True)
+@router.callback_query(F.data == "menu:search")
+async def menu_search(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    await state.set_state(SearchForm.query)
+    await q.message.answer(
+        "🔎 <b>Пошук товарів</b>\n\n"
+        "Напишіть слово для пошуку — назву товару, місто або частину опису.\n"
+        "Наприклад: <i>iPhone</i>, <i>Київ</i>, <i>диски</i>.\n\n"
+        "Натисніть /cancel, щоб скасувати.",
+        reply_markup=cancel_kb(),
+    )
+
+
+@router.callback_query(F.data == "menu:notify")
+async def menu_notify(q: CallbackQuery):
+    await q.answer()
+    subscribed = await get_subscriptions(q.from_user.id)
+    await q.message.answer(
+        NOTIFY_TEXT, reply_markup=notifications_kb(subscribed)
+    )
+
+
+@router.callback_query(F.data.startswith("notif:"))
+async def notif_toggle(q: CallbackQuery):
+    key = q.data.split(":", 1)[1]
+    known = {cat["key"] for cat in available_categories(HARDCODED_TOPICS)}
+    if key not in known:
+        await q.answer("Невідома категорія", show_alert=True)
+        return
+    enabled = await toggle_subscription(q.from_user.id, key)
+    await q.answer("✅ Сповіщення увімкнено" if enabled else "⬜ Сповіщення вимкнено")
+    subscribed = await get_subscriptions(q.from_user.id)
+    try:
+        await q.message.edit_reply_markup(
+            reply_markup=notifications_kb(subscribed)
+        )
+    except Exception:
+        await q.message.answer(
+            NOTIFY_TEXT, reply_markup=notifications_kb(subscribed)
+        )
 
 
 def _ad_public_link(chat_id, group_message_ids) -> str | None:
@@ -1179,67 +1570,197 @@ def _ad_public_link(chat_id, group_message_ids) -> str | None:
     return f"https://t.me/c/{internal}/{mids[0]}"
 
 
-async def _ads_view(user_id: int, favorites: bool = False):
-    """Текст і кнопки для «Мої оголошення» або «Обране»."""
-    ads = await (get_user_favorites(user_id) if favorites else get_user_ads(user_id))
-    title = "❤️ <b>Обране</b>" if favorites else "📦 <b>Мої оголошення</b>"
+ADS_PAGE_SIZE = 5
 
-    if not ads:
-        text = (
-            "❤️ У вас поки немає обраного.\n\n"
-            "Натисніть «❤️ В обране» під оголошенням у групі."
-            if favorites
-            else "📦 У вас поки немає активних оголошень."
-        )
+
+def _ad_category_line(ad) -> str:
+    category = CATEGORY_TITLE.get(ad["category_key"] or "", ad["category_key"] or "—")
+    subcategory = (ad["subcategory"] or "").strip()
+    if subcategory:
+        return f"📂 {category} · {escape(subcategory)}"
+    return f"📂 {category}"
+
+
+def _ad_dates(ad) -> str:
+    published = ad["published_at"] or ad["created_at"]
+    expires = ad["expires_at"]
+    if not expires and published:
+        dt = _parse_dt(published)
+        if dt:
+            expires = (dt + timedelta(days=AD_TTL_DAYS)).isoformat(timespec="seconds")
+
+    lines = [f"📅 Опубліковано: {_fmt_dt(published)}"]
+    if expires:
+        left = _days_left(expires)
+        suffix = f" · залишилось {left} дн." if left is not None else ""
+        lines.append(f"⏳ Діє до: {_fmt_dt(expires)}{suffix}")
+    return "\n".join(lines)
+
+
+async def _ads_view(user_id: int, favorites: bool = False, page: int = 0):
+    """Текст і кнопки для «Мої оголошення» або «Обране»."""
+    all_ads = await (
+        get_user_favorites(user_id) if favorites else get_user_ads(user_id)
+    )
+
+    if not all_ads:
+        if favorites:
+            text = (
+                "❤️ <b>Обране</b>\n\n"
+                "У вас поки немає збережених оголошень.\n\n"
+                "Натисніть «❤️ В обране» під оголошенням у групі, "
+                "і воно з'явиться тут."
+            )
+        else:
+            text = (
+                "📦 <b>Мої оголошення</b>\n\n"
+                "У вас поки немає активних оголошень.\n\n"
+                "Натисніть «➕ Створити оголошення», щоб розмістити перше."
+            )
         markup = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="➕ Подати оголошення", callback_data="menu:new")],
+                [
+                    InlineKeyboardButton(
+                        text="➕ Створити оголошення", callback_data="menu:new"
+                    )
+                ],
                 [InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")],
             ]
         )
         return text, markup
 
-    lines = [title, ""]
-    rows = []
-    for index, ad in enumerate(ads, 1):
-        price = price_text(ad["price_kind"], ad["price_value"])
-        city = escape(ad["city"] or "")
-        line = f"{index}. <b>{escape(ad['title'] or '')}</b> — {price}"
-        if city:
-            line += f" — {city}"
-        lines.append(line)
+    pages = max(1, (len(all_ads) + ADS_PAGE_SIZE - 1) // ADS_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    start = page * ADS_PAGE_SIZE
+    ads = all_ads[start:start + ADS_PAGE_SIZE]
 
-        row = []
+    if favorites:
+        lines = [
+            "❤️ <b>Обране</b>",
+            "",
+            "Оголошення, які ви зберегли. Натисніть «🔗 Відкрити», "
+            "щоб переглянути його в групі.",
+            "",
+        ]
+    else:
+        lines = [
+            "📦 <b>Мої оголошення</b>",
+            "",
+            "Тут ваші активні оголошення.",
+            "«✏️ Редагувати» — змінити назву, опис, ціну, місто, "
+            "доставку чи контакт.",
+            "«🗑 Видалити» — прибрати оголошення з бота і з групи.",
+            "",
+        ]
+
+    rows = []
+    for index, ad in enumerate(ads, start=1):
+        number = start + index
+        lines.append(f"<b>{number}. {escape(ad['title'] or '')}</b>")
+        if not favorites:
+            lines.append(_ad_category_line(ad))
+        lines.append(f"💰 {price_text(ad['price_kind'], ad['price_value'])}")
+        city = escape(ad["city"] or "")
+        if city:
+            lines.append(f"📍 {city}")
+        if not favorites:
+            lines.append(_ad_dates(ad))
+        lines.append("──────────────")
+
         link = _ad_public_link(ad["chat_id"], ad["group_message_ids"])
-        if link:
-            row.append(InlineKeyboardButton(text=f"🔗 №{index}", url=link))
         if favorites:
-            row.append(
+            row = [
                 InlineKeyboardButton(
-                    text=f"💔 №{index}", callback_data=f"fav:del:{ad['id']}"
+                    text=f"💔 Прибрати №{number}",
+                    callback_data=f"fav:del:{ad['id']}",
                 )
-            )
+            ]
+            if link:
+                row.insert(
+                    0,
+                    InlineKeyboardButton(
+                        text=f"🔗 Відкрити №{number}", url=link
+                    ),
+                )
+            rows.append(row)
         else:
-            row.append(
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"✏️ Редагувати №{number}",
+                        callback_data=f"adedit:{ad['id']}",
+                    ),
+                    InlineKeyboardButton(
+                        text=f"🗑 Видалити №{number}",
+                        callback_data=f"ad:del:{ad['id']}",
+                    ),
+                ]
+            )
+            if link:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"🔗 Відкрити №{number} в групі", url=link
+                        )
+                    ]
+                )
+
+    if pages > 1:
+        prefix = "favpage" if favorites else "mypage"
+        nav = []
+        if page > 0:
+            nav.append(
                 InlineKeyboardButton(
-                    text=f"🗑 №{index}", callback_data=f"ad:del:{ad['id']}"
+                    text="⬅️ Назад", callback_data=f"{prefix}:{page - 1}"
                 )
             )
-        rows.append(row)
-    rows.append([InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")])
+        nav.append(
+            InlineKeyboardButton(
+                text=f"{page + 1} / {pages}", callback_data="noop"
+            )
+        )
+        if page < pages - 1:
+            nav.append(
+                InlineKeyboardButton(
+                    text="Далі ➡️", callback_data=f"{prefix}:{page + 1}"
+                )
+            )
+        rows.append(nav)
+
+    bottom = []
+    if not favorites:
+        bottom.append(
+            InlineKeyboardButton(
+                text="➕ Створити оголошення", callback_data="menu:new"
+            )
+        )
+    bottom.append(
+        InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")
+    )
+    rows.append(bottom)
+
+    lines.append("")
+    lines.append(f"<i>Показано {start + 1}–{start + len(ads)} із {len(all_ads)}</i>")
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _show_ads(message: Message, user_id: int,
-                    favorites: bool = False, edit: bool = False):
-    text, markup = await _ads_view(user_id, favorites)
+                    favorites: bool = False, page: int = 0,
+                    edit: bool = False):
+    text, markup = await _ads_view(user_id, favorites, page)
     if edit:
         try:
-            await message.edit_text(text, reply_markup=markup)
+            await message.edit_text(
+                text,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
             return
         except Exception:
             pass
-    await message.answer(text, reply_markup=markup)
+    await message.answer(
+        text, reply_markup=markup, disable_web_page_preview=True
+    )
 
 
 @router.callback_query(F.data == "menu:my")
@@ -1252,6 +1773,498 @@ async def menu_my(q: CallbackQuery):
 async def menu_fav(q: CallbackQuery):
     await q.answer()
     await _show_ads(q.message, q.from_user.id, favorites=True)
+
+
+@router.callback_query(F.data == "noop")
+async def noop(q: CallbackQuery):
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("mypage:"))
+async def my_ads_page(q: CallbackQuery):
+    try:
+        page = int(q.data.split(":", 1)[1])
+    except ValueError:
+        page = 0
+    await q.answer()
+    await _show_ads(q.message, q.from_user.id, favorites=False, page=page, edit=True)
+
+
+@router.callback_query(F.data.startswith("favpage:"))
+async def fav_ads_page(q: CallbackQuery):
+    try:
+        page = int(q.data.split(":", 1)[1])
+    except ValueError:
+        page = 0
+    await q.answer()
+    await _show_ads(q.message, q.from_user.id, favorites=True, page=page, edit=True)
+
+
+# --------------------------------------------------------- редагування оголошень
+
+def _ad_photo_list(photos) -> list[str]:
+    return list(photos or [])
+
+
+def _delivery_keys_from_text(text: str | None) -> list[str]:
+    """Відновлює ключі доставки зі збереженого тексту."""
+    if not text:
+        return []
+    labels = [part.strip() for part in str(text).split(",") if part.strip()]
+    keys = []
+    for key, label in DELIVERY_OPTIONS:
+        short = label.split(" ", 1)[1]
+        if short in labels:
+            keys.append(key)
+    return keys
+
+
+async def _ad_form_data(ad) -> dict:
+    """Перетворює рядок БД у дані, з якими працює майстер/публікація."""
+    photos = await get_ad_photos(int(ad["id"]))
+    return {
+        "user_id": ad["user_id"],
+        "username": ad["contact_username"] or "",
+        "full_name": "",
+        "category_key": ad["category_key"],
+        "subcategory": ad["subcategory"],
+        "title": ad["title"],
+        "description": ad["description"],
+        "price_kind": ad["price_kind"],
+        "price_value": ad["price_value"],
+        "city": ad["city"],
+        "delivery": [
+            part.strip()
+            for part in str(ad["delivery"] or "").split(",")
+            if part.strip()
+        ],
+        "delivery_keys": _delivery_keys_from_text(ad["delivery"]),
+        "photos": photos,
+        "contact_mode": ad["contact_mode"],
+        "contact_username": ad["contact_username"] or "",
+        "chat_id": ad["chat_id"],
+        "thread_id": ad["thread_id"],
+    }
+
+
+async def _remove_group_messages(bot: Bot, ad) -> None:
+    try:
+        mids = json.loads(ad["group_message_ids"] or "[]")
+    except Exception:
+        mids = []
+    for mid in mids:
+        try:
+            await bot.delete_message(ad["chat_id"], int(mid))
+        except Exception:
+            pass
+
+
+async def _ad_edit_card(ad) -> tuple[str, InlineKeyboardMarkup]:
+    data = await _ad_form_data(ad)
+    photos = len(data.get("photos") or [])
+    text = (
+        f"✏️ <b>Редагування оголошення</b>\n\n"
+        f"<b>{escape(ad['title'] or '')}</b>\n"
+        f"💰 {price_text(ad['price_kind'], ad['price_value'])}\n"
+        f"📍 {escape(ad['city'] or '—')}\n"
+        f"{_ad_category_line(ad)}\n"
+        f"🖼 Фото: {photos}\n"
+        f"{_ad_dates(ad)}\n\n"
+        "Натисніть поле, яке хочете змінити. "
+        "Після зміни оголошення в групі оновиться автоматично."
+    )
+    return text, ad_edit_kb(int(ad["id"]))
+
+
+async def _repost_ad(bot: Bot, ad_id: int) -> tuple[bool, str]:
+    """Публікує оголошення в групі заново після редагування."""
+    ad = await get_ad(ad_id)
+    if not ad:
+        return False, "Оголошення не знайдено."
+    if not ad["chat_id"] or not ad["thread_id"]:
+        return False, "Оголошення ще не опубліковане в групі."
+
+    data = await _ad_form_data(ad)
+    try:
+        chat = await bot.get_chat(int(ad["chat_id"]))
+    except Exception as e:
+        logger.warning("repost get_chat failed: %s", e)
+        return False, "Не можу знайти групу для публікації."
+
+    await _remove_group_messages(bot, ad)
+    try:
+        message_ids = await _send_ad_post(
+            bot, chat.id, int(ad["thread_id"]), data, ad_id
+        )
+    except Exception as e:
+        logger.exception("repost failed: %s", e)
+        return False, (
+            "❌ Не вдалося оновити оголошення в групі. "
+            "Перевірте права бота."
+        )
+
+    await update_ad_messages(ad_id, message_ids)
+    return True, "✅ Зміни збережено. Оголошення в групі оновлено."
+
+
+async def _show_edit_card(message: Message, ad_id: int, edit: bool = False):
+    ad = await get_ad(ad_id)
+    if not ad:
+        await message.answer("Оголошення не знайдено.", reply_markup=main_menu())
+        return
+    text, markup = await _ad_edit_card(ad)
+    if edit:
+        try:
+            await message.edit_text(text, reply_markup=markup,
+                                    disable_web_page_preview=True)
+            return
+        except Exception:
+            pass
+    await message.answer(text, reply_markup=markup,
+                         disable_web_page_preview=True)
+
+
+async def _save_edit(message: Message, state: FSMContext, field: str, value,
+                     success: str, bot: Bot = None):
+    data = await state.get_data()
+    ad_id = int(data.get("edit_ad_id") or 0)
+    ad = await get_ad(ad_id)
+    if not ad or ad["user_id"] != message.from_user.id:
+        await state.clear()
+        await message.answer("Це не ваше оголошення.", reply_markup=main_menu())
+        return
+    await update_ad_field(ad_id, field, value)
+    ok, note = await _repost_ad(bot or message.bot, ad_id)
+    await state.clear()
+    await message.answer(note, disable_web_page_preview=True)
+    await _show_edit_card(message, ad_id)
+
+
+@router.callback_query(F.data.startswith("adedit:"))
+async def ad_edit_start(q: CallbackQuery):
+    try:
+        ad_id = int(q.data.split(":", 1)[1])
+    except ValueError:
+        await q.answer("Помилка.", show_alert=True)
+        return
+    ad = await get_ad(ad_id)
+    if not ad or ad["user_id"] != q.from_user.id:
+        await q.answer("Це не ваше оголошення.", show_alert=True)
+        return
+    await q.answer()
+    await _show_edit_card(q.message, ad_id)
+
+
+@router.callback_query(F.data.startswith("adef:"))
+async def ad_edit_field(q: CallbackQuery, state: FSMContext):
+    try:
+        _, raw_id, field = q.data.split(":")
+        ad_id = int(raw_id)
+    except (ValueError, IndexError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+    ad = await get_ad(ad_id)
+    if not ad or ad["user_id"] != q.from_user.id:
+        await q.answer("Це не ваше оголошення.", show_alert=True)
+        return
+
+    await state.set_data({"edit_ad_id": ad_id})
+    await q.answer()
+
+    if field == "title":
+        await state.set_state(AdEditForm.title)
+        await q.message.answer(
+            "📦 <b>Нова назва</b>\n\n"
+            f"Зараз: <b>{escape(ad['title'] or '')}</b>\n\n"
+            "Напишіть нову назву (від 3 до 120 символів).",
+            reply_markup=cancel_kb(),
+        )
+    elif field == "description":
+        await state.set_state(AdEditForm.description)
+        await q.message.answer(
+            "📝 <b>Новий опис</b>\n\n"
+            "Напишіть новий опис (від 10 до 2000 символів).",
+            reply_markup=cancel_kb(),
+        )
+    elif field == "city":
+        await state.set_state(AdEditForm.city)
+        await q.message.answer(
+            "📍 <b>Нове місто</b>\n\n"
+            f"Зараз: {escape(ad['city'] or '—')}\n\n"
+            "Напишіть назву міста.",
+            reply_markup=cancel_kb(),
+        )
+    elif field == "price":
+        await q.message.answer(
+            "💰 <b>Нова ціна</b>\n\n"
+            f"Зараз: {price_text(ad['price_kind'], ad['price_value'])}\n\n"
+            "Оберіть варіант:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🔢 Вказати суму",
+                            callback_data=f"adep:{ad_id}:fixed",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="🤝 Договірна",
+                            callback_data=f"adep:{ad_id}:deal",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="🎁 Безкоштовно",
+                            callback_data=f"adep:{ad_id}:free",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="⬅️ Назад", callback_data=f"adedit:{ad_id}"
+                        )
+                    ],
+                ]
+            ),
+        )
+    elif field == "delivery":
+        await state.update_data(
+            edit_delivery_keys=_delivery_keys_from_text(ad["delivery"])
+        )
+        await q.message.answer(
+            "🚚 <b>Доставка</b>\n\n"
+            "Натисніть варіант, щоб увімкнути або вимкнути його, "
+            "потім «Готово».",
+            reply_markup=_edit_delivery_kb(ad_id, _delivery_keys_from_text(ad["delivery"])),
+        )
+    elif field == "contact":
+        await q.message.answer(
+            "👤 <b>Контакт продавця</b>\n\n"
+            "Оберіть, як покупці зможуть з вами зв'язатися:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="👤 Мій Telegram-профіль",
+                            callback_data=f"adec:{ad_id}:username",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="🔒 Через бота (приховати)",
+                            callback_data=f"adec:{ad_id}:bot",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="⬅️ Назад", callback_data=f"adedit:{ad_id}"
+                        )
+                    ],
+                ]
+            ),
+        )
+
+
+def _edit_delivery_kb(ad_id: int, keys) -> InlineKeyboardMarkup:
+    selected = set(keys or [])
+    rows = []
+    for key, label in DELIVERY_OPTIONS:
+        mark = "✅ " if key in selected else "⬜ "
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=mark + label, callback_data=f"aded:{ad_id}:{key}"
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="💾 Готово", callback_data=f"aded:{ad_id}:done"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data=f"adedit:{ad_id}"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("adep:"))
+async def ad_edit_price_kind(q: CallbackQuery, state: FSMContext):
+    try:
+        _, raw_id, kind = q.data.split(":")
+        ad_id = int(raw_id)
+    except (ValueError, IndexError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+    ad = await get_ad(ad_id)
+    if not ad or ad["user_id"] != q.from_user.id:
+        await q.answer("Це не ваше оголошення.", show_alert=True)
+        return
+    await q.answer()
+
+    if kind == "fixed":
+        await state.set_data({"edit_ad_id": ad_id})
+        await state.set_state(AdEditForm.price_value)
+        await q.message.answer(
+            "🔢 Введіть нову ціну числом, наприклад: 15000", reply_markup=cancel_kb()
+        )
+        return
+
+    value = 0 if kind == "free" else None
+    await update_ad_field(ad_id, "price_kind", kind)
+    await update_ad_field(ad_id, "price_value", value)
+    ok, note = await _repost_ad(q.bot, ad_id)
+    await q.message.answer(note, disable_web_page_preview=True)
+    await _show_edit_card(q.message, ad_id)
+
+
+@router.callback_query(F.data.startswith("aded:"))
+async def ad_edit_delivery(q: CallbackQuery, state: FSMContext):
+    try:
+        _, raw_id, key = q.data.split(":")
+        ad_id = int(raw_id)
+    except (ValueError, IndexError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+    ad = await get_ad(ad_id)
+    if not ad or ad["user_id"] != q.from_user.id:
+        await q.answer("Це не ваше оголошення.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    if data.get("edit_ad_id") != ad_id:
+        await state.set_data({"edit_ad_id": ad_id})
+        data = await state.get_data()
+    keys = list(data.get("edit_delivery_keys") or
+                _delivery_keys_from_text(ad["delivery"]))
+
+    if key == "done":
+        if not keys:
+            await q.answer("Оберіть хоча б один варіант", show_alert=True)
+            return
+        labels = [
+            dict(DELIVERY_OPTIONS)[k].split(" ", 1)[1]
+            for k in keys if k in dict(DELIVERY_OPTIONS)
+        ]
+        await update_ad_field(ad_id, "delivery", ", ".join(labels))
+        await state.clear()
+        ok, note = await _repost_ad(q.bot, ad_id)
+        await q.answer()
+        await q.message.answer(note, disable_web_page_preview=True)
+        await _show_edit_card(q.message, ad_id)
+        return
+
+    if key in keys:
+        keys.remove(key)
+    else:
+        keys.append(key)
+    await state.update_data(edit_delivery_keys=keys)
+    await q.answer()
+    try:
+        await q.message.edit_reply_markup(
+            reply_markup=_edit_delivery_kb(ad_id, keys)
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("adec:"))
+async def ad_edit_contact(q: CallbackQuery, state: FSMContext):
+    try:
+        _, raw_id, mode = q.data.split(":")
+        ad_id = int(raw_id)
+    except (ValueError, IndexError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+    ad = await get_ad(ad_id)
+    if not ad or ad["user_id"] != q.from_user.id:
+        await q.answer("Це не ваше оголошення.", show_alert=True)
+        return
+
+    username = q.from_user.username or ""
+    if mode == "username" and not username:
+        await q.answer(
+            "У вашому профілі немає @username. Оберіть «Через бота».",
+            show_alert=True,
+        )
+        return
+
+    await update_ad_field(ad_id, "contact_mode", mode)
+    await update_ad_field(
+        ad_id, "contact_username", username if mode == "username" else ""
+    )
+    await state.clear()
+    ok, note = await _repost_ad(q.bot, ad_id)
+    await q.answer()
+    await q.message.answer(note, disable_web_page_preview=True)
+    await _show_edit_card(q.message, ad_id)
+
+
+@router.message(StateFilter(AdEditForm), Command("cancel"))
+async def ad_edit_cancel_command(message: Message, state: FSMContext):
+    data = await state.get_data()
+    ad_id = int(data.get("edit_ad_id") or 0)
+    await state.clear()
+    await message.answer("❌ Редагування скасовано.", reply_markup=main_menu())
+    if ad_id:
+        await _show_edit_card(message, ad_id)
+
+
+@router.message(
+    StateFilter(AdEditForm), F.text.lower().in_({"скасувати", "стоп", "відміна"})
+)
+async def ad_edit_cancel_word(message: Message, state: FSMContext):
+    await ad_edit_cancel_command(message, state)
+
+
+@router.message(StateFilter(AdEditForm.title), F.text)
+async def ad_edit_title(message: Message, state: FSMContext, bot: Bot):
+    title = " ".join(message.text.split())
+    if not (3 <= len(title) <= 120):
+        await message.answer("Назва має бути від 3 до 120 символів.")
+        return
+    await _save_edit(message, state, "title", title, "✅ Назву оновлено.", bot)
+
+
+@router.message(StateFilter(AdEditForm.description), F.text)
+async def ad_edit_description(message: Message, state: FSMContext, bot: Bot):
+    description = message.text.strip()
+    if not (10 <= len(description) <= 2000):
+        await message.answer("Опис має бути від 10 до 2000 символів.")
+        return
+    await _save_edit(message, state, "description", description,
+                     "✅ Опис оновлено.", bot)
+
+
+@router.message(StateFilter(AdEditForm.city), F.text)
+async def ad_edit_city(message: Message, state: FSMContext, bot: Bot):
+    city = " ".join(message.text.split())
+    if not (2 <= len(city) <= 40):
+        await message.answer("Назва міста має бути від 2 до 40 символів.")
+        return
+    await _save_edit(message, state, "city", city, "✅ Місто оновлено.", bot)
+
+
+@router.message(StateFilter(AdEditForm.price_value), F.text)
+async def ad_edit_price_value(message: Message, state: FSMContext, bot: Bot):
+    raw = message.text.replace(" ", "").replace("грн", "").replace("₴", "").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= 10 ** 9):
+        await message.answer("Введіть ціну числом, напр. 15000.")
+        return
+    data = await state.get_data()
+    ad_id = int(data.get("edit_ad_id") or 0)
+    await update_ad_field(ad_id, "price_kind", "fixed")
+    await update_ad_field(ad_id, "price_value", int(raw))
+    ok, note = await _repost_ad(bot, ad_id)
+    await state.clear()
+    await message.answer(note, disable_web_page_preview=True)
+    await _show_edit_card(message, ad_id)
 
 
 @router.callback_query(F.data.startswith("ad:del:"))
@@ -1385,6 +2398,12 @@ async def photos_done(q: CallbackQuery, state: FSMContext):
     await q.answer()
     # Фото необов'язкові: «Далі» завжди веде до наступного кроку,
     # навіть якщо користувач не додав жодного фото.
+    data = await state.get_data()
+    if data.get("_edit"):
+        # Редагування фото з попереднього перегляду — повертаємось туди ж.
+        await state.update_data(_edit=False)
+        await _show_preview(q.message, state)
+        return
     await _ask_title(q.message, state)
 
 
@@ -1522,10 +2541,98 @@ async def wizard_cancel(q: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("ad:contact:"))
 async def ad_contact(q: CallbackQuery):
-    await q.answer(
-        "🔒 Продавець обрав зв'язок через бота. Ця функція з'явиться на етапі 3.",
-        show_alert=True,
+    """Стара кнопка (callback) — перетворюємо її на посилання в бота."""
+    raw = q.data.split(":", 2)[2]
+    if not raw.isdigit():
+        await q.answer("Помилка.", show_alert=True)
+        return
+    ad_id = int(raw)
+    ad = await get_ad(ad_id)
+    if not ad or ad["status"] != "active":
+        await q.answer("Оголошення вже неактивне.", show_alert=True)
+        return
+    if (ad["contact_mode"] or "") != "bot":
+        uname = ad["contact_username"] or ""
+        await q.answer(
+            f"Продавець: @{uname}" if uname else "Контакт недоступний",
+            show_alert=True,
+        )
+        return
+    if not bot_username:
+        await q.answer("Бот ще не готовий, спробуйте пізніше.", show_alert=True)
+        return
+
+    url = f"https://t.me/{bot_username}?start=contact_{ad_id}"
+    try:
+        await q.message.edit_reply_markup(
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="💬 Написати через бота", url=url
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="❤️ В обране", callback_data=f"fav:add:{ad_id}"
+                        )
+                    ],
+                ]
+            )
+        )
+        await q.answer(
+            "Натисніть кнопку «💬 Написати через бота» ще раз."
+        )
+    except Exception:
+        await q.answer(
+            f"Відкрийте бота @{bot_username} і натисніть /start",
+            show_alert=True,
+        )
+
+
+@router.callback_query(F.data.startswith("relay:"))
+async def relay_reply(q: CallbackQuery, state: FSMContext):
+    """Кнопка «Відповісти» у приватному чаті бота."""
+    try:
+        _, raw_ad, raw_to = q.data.split(":", 2)
+        ad_id, to_id = int(raw_ad), int(raw_to)
+    except (ValueError, IndexError):
+        await q.answer("Помилка.", show_alert=True)
+        return
+
+    ad = await get_ad(ad_id)
+    if not ad or ad["status"] != "active":
+        await q.answer("Оголошення вже неактивне.", show_alert=True)
+        return
+
+    seller_id = int(ad["user_id"])
+    if q.from_user.id == seller_id:
+        recipient = to_id
+        if recipient == seller_id:
+            await q.answer("Не можна відповісти собі.", show_alert=True)
+            return
+        role = "seller"
+        prompt = (
+            "✏️ <b>Відповідь покупцю</b>\n\n"
+            f"Оголошення: <b>{escape(ad['title'] or '')}</b>\n\n"
+            "Напишіть відповідь одним текстом.\n"
+            "Натисніть /cancel, щоб скасувати."
+        )
+    else:
+        recipient = seller_id
+        role = "buyer"
+        prompt = _contact_prompt(ad)
+
+    await state.set_state(ContactForm.compose)
+    await state.set_data(
+        {
+            "contact_ad_id": ad_id,
+            "contact_to": recipient,
+            "contact_role": role,
+        }
     )
+    await q.answer()
+    await q.message.answer(prompt, reply_markup=cancel_kb())
 
 
 @router.message(StateFilter(AdForm), Command("cancel"))
@@ -1540,6 +2647,173 @@ async def cancel_word(message: Message, state: FSMContext):
     await state.clear()
     await delete_draft(message.from_user.id)
     await message.answer("❌ Скасовано.", reply_markup=main_menu())
+
+
+@router.message(StateFilter(ContactForm), Command("cancel"))
+async def contact_cancel_command(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ Скасовано.", reply_markup=main_menu())
+
+
+@router.message(
+    StateFilter(ContactForm), F.text.lower().in_({"скасувати", "стоп", "відміна"})
+)
+async def contact_cancel_word(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ Скасовано.", reply_markup=main_menu())
+
+
+@router.message(StateFilter(ContactForm.compose), F.text)
+async def contact_message_input(message: Message, state: FSMContext, bot: Bot):
+    """Пересилає повідомлення покупця продавцю або відповідь назад."""
+    data = await state.get_data()
+    ad_id = data.get("contact_ad_id")
+    to_id = data.get("contact_to")
+    role = data.get("contact_role") or "buyer"
+    text = (message.text or "").strip()
+
+    ad = await get_ad(int(ad_id)) if ad_id else None
+    if not ad:
+        await state.clear()
+        await message.answer(
+            "❌ Оголошення не знайдено. Можливо, його вже видалили.",
+            reply_markup=main_menu(),
+        )
+        return
+    if ad["status"] != "active":
+        await state.clear()
+        await message.answer(
+            "❌ Оголошення вже неактивне.", reply_markup=main_menu()
+        )
+        return
+    if not text:
+        return
+    if len(text) > 3500:
+        await message.answer(
+            "❌ Повідомлення задовге (максимум 3500 символів)."
+        )
+        return
+
+    seller_id = int(ad["user_id"])
+    if role == "seller":
+        if message.from_user.id != seller_id:
+            await state.clear()
+            await message.answer(
+                "❌ Ви не можете відповідати від імені продавця.",
+                reply_markup=main_menu(),
+            )
+            return
+        recipient = int(to_id) if to_id else 0
+        if not recipient or recipient == seller_id:
+            await state.clear()
+            await message.answer(
+                "❌ Не знаю, кому відповісти.", reply_markup=main_menu()
+            )
+            return
+        body = (
+            "💬 <b>Відповідь продавця</b>\n\n"
+            f"Оголошення: <b>{escape(ad['title'] or '')}</b>\n\n"
+            f"{escape(text)}"
+        )
+        keyboard = _reply_kb(int(ad["id"]), seller_id, for_seller=False)
+        ok_text = "✅ Відповідь надіслано покупцю."
+        fail_text = (
+            "❌ Не вдалося доставити відповідь. "
+            "Можливо, покупець заблокував бота."
+        )
+    else:
+        recipient = seller_id
+        body = (
+            "💬 <b>Нове повідомлення від покупця</b>\n\n"
+            f"Оголошення: <b>{escape(ad['title'] or '')}</b>\n"
+            f"Від: {_user_label(message.from_user)}\n\n"
+            f"{escape(text)}"
+        )
+        keyboard = _reply_kb(int(ad["id"]), message.from_user.id, for_seller=True)
+        ok_text = "✅ Повідомлення надіслано продавцю. Відповідь прийде сюди."
+        fail_text = (
+            "❌ Не вдалося доставити повідомлення. "
+            "Можливо, продавець заблокував бота."
+        )
+
+    try:
+        await bot.send_message(recipient, body, reply_markup=keyboard)
+    except Exception as e:
+        logger.warning(
+            "contact relay failed %s -> %s: %s",
+            message.from_user.id, recipient, e,
+        )
+        await state.clear()
+        await message.answer(fail_text, reply_markup=main_menu())
+        return
+
+    await state.clear()
+    await message.answer(ok_text, reply_markup=main_menu())
+
+
+@router.message(StateFilter(SearchForm), Command("cancel"))
+async def search_cancel_command(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ Пошук скасовано.", reply_markup=main_menu())
+
+
+@router.message(
+    StateFilter(SearchForm), F.text.lower().in_({"скасувати", "стоп", "відміна"})
+)
+async def search_cancel_word(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ Пошук скасовано.", reply_markup=main_menu())
+
+
+@router.message(StateFilter(SearchForm.query), F.text)
+async def search_input(message: Message, state: FSMContext):
+    query = (message.text or "").strip()
+    if len(query) < 2:
+        await message.answer("Введіть хоча б 2 символи для пошуку.")
+        return
+
+    await state.clear()
+    ads = await search_ads(query)
+    if not ads:
+        await message.answer(
+            f"🔎 За запитом «{escape(query)}» нічого не знайдено.\n\n"
+            "Спробуйте інше слово або перегляньте категорії.",
+            reply_markup=main_menu(),
+        )
+        return
+
+    lines = [
+        f"🔎 <b>Результати за запитом «{escape(query)}»</b>",
+        "",
+    ]
+    rows = []
+    for index, ad in enumerate(ads, 1):
+        price = price_text(ad["price_kind"], ad["price_value"])
+        city = escape(ad["city"] or "")
+        line = f"{index}. <b>{escape(ad['title'] or '')}</b> — {price}"
+        if city:
+            line += f" — {city}"
+        lines.append(line)
+
+        row = []
+        link = _ad_public_link(ad["chat_id"], ad["group_message_ids"])
+        if link:
+            row.append(InlineKeyboardButton(text=f"🔗 №{index}", url=link))
+        row.append(
+            InlineKeyboardButton(
+                text=f"❤️ №{index}", callback_data=f"fav:add:{ad['id']}"
+            )
+        )
+        rows.append(row)
+
+    rows.append(
+        [InlineKeyboardButton(text="🏠 Головне меню", callback_data="menu:home")]
+    )
+    await message.answer(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        disable_web_page_preview=True,
+    )
 
 
 async def _after_field(message: Message, state: FSMContext, next_step: str):
@@ -1622,6 +2896,114 @@ async def city_input(message: Message, state: FSMContext):
 
 # ---------------------------------------------------------------- публікація
 
+async def _notify_subscribers(bot: Bot, ad_id: int, data: dict,
+                              chat, message_ids) -> None:
+    """Пише в приват усім, хто стежить за категорією (крім продавця)."""
+    category = data.get("category_key")
+    if not category:
+        return
+    subscribers = await get_subscribers(category)
+    if not subscribers:
+        return
+
+    seller_id = int(data.get("user_id") or 0)
+    link = _ad_link(chat, message_ids[0])
+    title = escape(data.get("title") or "")
+    price = price_text(data.get("price_kind"), data.get("price_value"))
+    city = escape(data.get("city") or "")
+    category_title = CATEGORY_TITLE.get(category, category)
+
+    text = (
+        f"🔔 <b>Нове оголошення</b> у категорії «{category_title}»\n\n"
+        f"<b>{title}</b>\n"
+        f"💰 {price}\n"
+        f"📍 {city}"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Відкрити", url=link)],
+            [
+                InlineKeyboardButton(
+                    text="❤️ В обране", callback_data=f"fav:add:{ad_id}"
+                )
+            ],
+        ]
+    )
+
+    for user_id in subscribers:
+        if user_id == seller_id:
+            continue
+        try:
+            await bot.send_message(
+                user_id, text, reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+        except Exception as e:
+            logger.warning("notify subscriber %s failed: %s", user_id, e)
+
+
+async def _send_ad_post(bot: Bot, chat_id: int, thread_id: int, data: dict,
+                        ad_id: int) -> list[int]:
+    """Надсилає оголошення в гілку групи. Повертає id повідомлень."""
+    username = data.get("username") or ""
+    contact_url = (
+        f"https://t.me/{username}"
+        if data.get("contact_mode") == "username" and username
+        else None
+    )
+    markup = ad_contact_kb(ad_id, contact_url)
+
+    full_text = build_ad_text(data)
+    photos = data.get("photos") or []
+    message_ids: list[int] = []
+
+    if not photos:
+        msg = await bot.send_message(
+            chat_id, full_text, reply_markup=markup, message_thread_id=thread_id
+        )
+        message_ids.append(msg.message_id)
+    elif len(photos) == 1:
+        caption = full_text if len(full_text) <= 1024 else build_short_caption(data)
+        msg = await bot.send_photo(
+            chat_id,
+            photo=photos[0],
+            caption=caption,
+            reply_markup=markup,
+            message_thread_id=thread_id,
+        )
+        message_ids.append(msg.message_id)
+        if len(full_text) > 1024:
+            extra = await bot.send_message(
+                chat_id, full_text, message_thread_id=thread_id
+            )
+            message_ids.append(extra.message_id)
+    else:
+        caption = full_text if len(full_text) <= 1024 else build_short_caption(data)
+        media = [
+            InputMediaPhoto(media=file_id, parse_mode="HTML") for file_id in photos
+        ]
+        media[0] = InputMediaPhoto(
+            media=photos[0], caption=caption, parse_mode="HTML"
+        )
+        sent = await bot.send_media_group(
+            chat_id, media=media, message_thread_id=thread_id
+        )
+        message_ids.extend(m.message_id for m in sent)
+        if len(full_text) > 1024:
+            extra = await bot.send_message(
+                chat_id, full_text, message_thread_id=thread_id
+            )
+            message_ids.append(extra.message_id)
+        btn = await bot.send_message(
+            chat_id,
+            "💬 Зв'язатися з продавцем:",
+            reply_markup=markup,
+            message_thread_id=thread_id,
+        )
+        message_ids.append(btn.message_id)
+    return message_ids
+
+
 @router.callback_query(F.data == "preview:publish")
 async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
     await q.answer()
@@ -1664,63 +3046,10 @@ async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
 
     ad_id = await create_ad(data)
 
-    username = data.get("username") or ""
-    contact_url = (
-        f"https://t.me/{username}"
-        if data.get("contact_mode") == "username" and username
-        else None
-    )
-    markup = ad_contact_kb(ad_id, contact_url)
-
-    full_text = build_ad_text(data)
-    photos = data.get("photos") or []
-    message_ids: list[int] = []
-
     try:
-        if not photos:
-            msg = await bot.send_message(
-                chat.id, full_text, reply_markup=markup, message_thread_id=thread_id
-            )
-            message_ids.append(msg.message_id)
-        elif len(photos) == 1:
-            caption = full_text if len(full_text) <= 1024 else build_short_caption(data)
-            msg = await bot.send_photo(
-                chat.id,
-                photo=photos[0],
-                caption=caption,
-                reply_markup=markup,
-                message_thread_id=thread_id,
-            )
-            message_ids.append(msg.message_id)
-            if len(full_text) > 1024:
-                extra = await bot.send_message(
-                    chat.id, full_text, message_thread_id=thread_id
-                )
-                message_ids.append(extra.message_id)
-        else:
-            caption = full_text if len(full_text) <= 1024 else build_short_caption(data)
-            media = [
-                InputMediaPhoto(media=file_id, parse_mode="HTML") for file_id in photos
-            ]
-            media[0] = InputMediaPhoto(
-                media=photos[0], caption=caption, parse_mode="HTML"
-            )
-            sent = await bot.send_media_group(
-                chat.id, media=media, message_thread_id=thread_id
-            )
-            message_ids.extend(m.message_id for m in sent)
-            if len(full_text) > 1024:
-                extra = await bot.send_message(
-                    chat.id, full_text, message_thread_id=thread_id
-                )
-                message_ids.append(extra.message_id)
-            btn = await bot.send_message(
-                chat.id,
-                "💬 Зв'язатися з продавцем:",
-                reply_markup=markup,
-                message_thread_id=thread_id,
-            )
-            message_ids.append(btn.message_id)
+        message_ids = await _send_ad_post(
+            bot, chat.id, thread_id, data, ad_id
+        )
     except Exception as e:
         logger.exception("publish failed: %s", e)
         await delete_ad(ad_id)
@@ -1731,6 +3060,11 @@ async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     await mark_ad_published(ad_id, chat.id, thread_id, message_ids)
+
+    try:
+        await _notify_subscribers(bot, ad_id, data, chat, message_ids)
+    except Exception as e:
+        logger.warning("notify subscribers failed: %s", e)
 
     prompt = prompts.pop((chat.id, thread_id), None)
     if prompt:
@@ -2094,6 +3428,9 @@ async def _set_topics_closed(bot: Bot, chat_id: int, closed: bool):
     done, failed = [], []
     for row in rows:
         tid = int(row["thread_id"])
+        # Службові гілки («Правила» тощо) не закриваємо.
+        if closed and is_ignored_topic(row["name"] or ""):
+            continue
         try:
             if closed:
                 await bot.close_forum_topic(
@@ -2254,6 +3591,18 @@ async def moderate_group(message: Message, bot: Bot):
         prompts[key] = {"message_id": prompt.message_id, "ts": now_ts}
     except Exception as e:
         logger.warning("prompt failed chat=%s thread=%s: %s", chat.id, thread_id, e)
+
+
+# ---------------------------------------------------------------- будь-який текст
+
+@router.message(F.chat.type == "private", StateFilter(None), F.text)
+async def private_any_text(message: Message, state: FSMContext):
+    """Будь-яке повідомлення в приваті показує меню з кнопками.
+
+    Працює лише коли користувач не в процесі створення оголошення,
+    пошуку чи написання повідомлення продавцю.
+    """
+    await message.answer(WELCOME_TEXT, reply_markup=main_menu())
 
 
 # ===========================================================================
