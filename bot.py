@@ -3004,8 +3004,24 @@ async def _send_ad_post(bot: Bot, chat_id: int, thread_id: int, data: dict,
     return message_ids
 
 
+_publishing: set[int] = set()
+
+
 @router.callback_query(F.data == "preview:publish")
 async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
+    # Захист від подвійного натискання: один користувач — одна публікація одночасно.
+    uid = q.from_user.id
+    if uid in _publishing:
+        await q.answer("Публікую, зачекайте…")
+        return
+    _publishing.add(uid)
+    try:
+        await _publish_ad(q, state, bot)
+    finally:
+        _publishing.discard(uid)
+
+
+async def _publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
     await q.answer()
     data = await state.get_data()
     if not data.get("title") or not data.get("city"):
@@ -3639,6 +3655,40 @@ class UpdateLogger(BaseMiddleware):
         return await handler(event, data)
 
 
+EXPIRY_CHECK_SECONDS = int(os.getenv("EXPIRY_CHECK_SECONDS", "3600") or 3600)
+
+
+async def expire_ads_once(bot: Bot) -> int:
+    """Закриває прострочені оголошення: видаляє з групи, ставить 'expired'."""
+    ads = await get_expired_ads()
+    for ad in ads:
+        try:
+            await _remove_group_messages(bot, ad)
+        except Exception as e:
+            logger.warning("expire: remove messages ad=%s failed: %s", ad["id"], e)
+        await mark_ad_expired(ad["id"])
+        try:
+            await bot.send_message(
+                ad["user_id"],
+                f"⌛ Оголошення «{escape(ad['title'] or '')}» діяло {AD_TTL_DAYS} днів "
+                "і було знято з публікації. Створіть його знову в меню, якщо воно актуальне.",
+            )
+        except Exception:
+            pass
+    return len(ads)
+
+
+async def expiry_loop(bot: Bot):
+    while True:
+        try:
+            n = await expire_ads_once(bot)
+            if n:
+                logger.info("Expired ads closed: %s", n)
+        except Exception as e:
+            logger.warning("expiry loop error: %s", e)
+        await asyncio.sleep(EXPIRY_CHECK_SECONDS)
+
+
 async def main():
     logging.basicConfig(
         level=logging.INFO,
@@ -3701,7 +3751,11 @@ async def main():
         ]
     )
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    expiry_task = asyncio.create_task(expiry_loop(bot))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        expiry_task.cancel()
 
 
 if __name__ == "__main__":
