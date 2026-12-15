@@ -102,7 +102,7 @@ AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
 # Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v3-single-9"
+CODE_VERSION = "v3-single-12"
 
 
 # ===========================================================================
@@ -434,10 +434,13 @@ def main_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="➕ Створити оголошення", callback_data="menu:new")],
             [
                 InlineKeyboardButton(text="📦 Мої оголошення", callback_data="menu:my"),
-                InlineKeyboardButton(text="🔎 Пошук товарів", callback_data="menu:search"),
+                InlineKeyboardButton(text="🔨 Мої аукціони", callback_data="menu:myauc"),
             ],
             [
+                InlineKeyboardButton(text="🔎 Пошук товарів", callback_data="menu:search"),
                 InlineKeyboardButton(text="❤️ Обране", callback_data="menu:fav"),
+            ],
+            [
                 InlineKeyboardButton(text="🔔 Мої сповіщення", callback_data="menu:notify"),
             ],
             [InlineKeyboardButton(text="ℹ️ Правила та допомога", callback_data="menu:rules")],
@@ -619,6 +622,12 @@ def notifications_kb(subscribed: set[str]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def bot_start_url(payload: str = "new") -> str | None:
+    if not bot_username:
+        return None
+    return f"https://t.me/{bot_username}?start={payload}"
+
+
 def ad_contact_kb(ad_id: int, url: str | None, *, is_auction: bool = False) -> InlineKeyboardMarkup:
     rows = []
     if is_auction:
@@ -640,9 +649,13 @@ def ad_contact_kb(ad_id: int, url: str | None, *, is_auction: bool = False) -> I
             text="💬 Написати через бота", callback_data=f"ad:contact:{ad_id}"
         )
     rows.append([button])
-    rows.append([
+    action_row = [
         InlineKeyboardButton(text="❤️ В обране", callback_data=f"fav:add:{ad_id}")
-    ])
+    ]
+    create_url = bot_start_url("new")
+    if create_url:
+        action_row.append(InlineKeyboardButton(text="➕ Створити оголошення", url=create_url))
+    rows.append(action_row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1083,7 +1096,18 @@ async def get_user_ads(user_id: int, limit: int = 100):
         cur = await conn.execute(
             "SELECT * FROM ads WHERE user_id=? AND status='active' "
             "AND (expires_at IS NULL OR expires_at >= ?) "
-            "ORDER BY id DESC LIMIT ?",
+            "ORDER BY id ASC LIMIT ?",
+            (user_id, now(), limit),
+        )
+        return await cur.fetchall()
+
+
+async def get_user_auction_ads(user_id: int, limit: int = 100):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM ads WHERE user_id=? AND status='active' AND auction=1 "
+            "AND (expires_at IS NULL OR expires_at >= ?) "
+            "ORDER BY id ASC LIMIT ?",
             (user_id, now(), limit),
         )
         return await cur.fetchall()
@@ -1682,6 +1706,11 @@ async def cmd_start(message: Message, state: FSMContext):
             await _show_bid_screen(message, state, int(raw_id))
             return
 
+    # Швидке створення оголошення з кнопки
+    if payload in {"new", "create", "add"}:
+        await _start_new(message, state, user=message.from_user)
+        return
+
     if payload and "_" in payload:
         raw_chat, raw_thread = payload.split("_", 1)
         if raw_chat.lstrip("-").isdigit() and raw_thread.isdigit():
@@ -1810,11 +1839,15 @@ def _ad_dates(ad) -> str:
     return "\n".join(lines)
 
 
-async def _ads_view(user_id: int, favorites: bool = False, page: int = 0):
-    """Текст і кнопки для «Мої оголошення» або «Обране»."""
-    all_ads = await (
-        get_user_favorites(user_id) if favorites else get_user_ads(user_id)
-    )
+async def _ads_view(user_id: int, favorites: bool = False, page: int = 0,
+                    auctions_only: bool = False):
+    """Текст і кнопки для «Мої оголошення», «Мої аукціони» або «Обране»."""
+    if favorites:
+        all_ads = await get_user_favorites(user_id)
+    elif auctions_only:
+        all_ads = await get_user_auction_ads(user_id)
+    else:
+        all_ads = await get_user_ads(user_id)
 
     if not all_ads:
         if favorites:
@@ -1823,6 +1856,13 @@ async def _ads_view(user_id: int, favorites: bool = False, page: int = 0):
                 "У вас поки немає збережених оголошень.\n\n"
                 "Натисніть «❤️ В обране» під оголошенням у групі, "
                 "і воно з'явиться тут."
+            )
+        elif auctions_only:
+            text = (
+                "🔨 <b>Мої аукціони</b>\n\n"
+                "У вас поки немає активних аукціонів.\n\n"
+                "Щоб створити аукціон, натисніть «➕ Створити оголошення» "
+                "і оберіть категорію «Аукціон»."
             )
         else:
             text = (
@@ -1855,28 +1895,53 @@ async def _ads_view(user_id: int, favorites: bool = False, page: int = 0):
             "щоб переглянути його в групі.",
             "",
         ]
+    elif auctions_only:
+        lines = [
+            "🔨 <b>Мої аукціони</b>",
+            "",
+            "Тут ваші активні лоти на аукціоні.",
+            "Показано стартову/поточну ставку, кількість ставок і час завершення.",
+            "",
+        ]
     else:
         lines = [
             "📦 <b>Мої оголошення</b>",
             "",
-            "Тут ваші активні оголошення.",
-            "«✏️ Редагувати» — змінити назву, опис, ціну, місто, "
-            "доставку чи контакт.",
-            "«🗑 Видалити» — прибрати оголошення з бота і з групи.",
+            "Тут ваші активні оголошення (у порядку додавання).",
+            "«✏️» — редагувати, «🗑» — видалити, «🔗» — відкрити в групі.",
             "",
         ]
+
+    def short_title(value: str, limit: int = 28) -> str:
+        value = " ".join((value or "").split())
+        if len(value) <= limit:
+            return value
+        return value[: limit - 1].rstrip() + "…"
 
     rows = []
     for index, ad in enumerate(ads, start=1):
         number = start + index
-        lines.append(f"<b>{number}. {escape(ad['title'] or '')}</b>")
+        title = escape(ad["title"] or "")
+        short = escape(short_title(ad["title"] or ""))
+        lines.append(f"<b>Оголошення №{number}. {title}</b>")
         if not favorites:
             lines.append(_ad_category_line(ad))
-        lines.append(f"💰 {price_text(ad['price_kind'], ad['price_value'])}")
+        if ad["auction"] if "auction" in ad.keys() else False:
+            start_price = int(ad["start_price"] or ad["price_value"] or 0)
+            current = ad["current_bid"]
+            bid_count = int(ad["bid_count"] or 0)
+            lines.append(f"💰 Старт: {money(start_price)} грн")
+            lines.append(f"📈 Поточна ставка: {(money(int(current)) + ' грн') if current is not None else 'ще немає'}")
+            lines.append(f"👥 Ставок: {bid_count}")
+            end_at = ad["auction_end_at"]
+            if end_at:
+                lines.append(f"⏳ Завершення: {_fmt_dt(end_at)} ({_fmt_left(end_at)})")
+        else:
+            lines.append(f"💰 {price_text(ad['price_kind'], ad['price_value'])}")
         city = escape(ad["city"] or "")
         if city:
             lines.append(f"📍 {city}")
-        if not favorites:
+        if not favorites and not (ad["auction"] if "auction" in ad.keys() else False):
             lines.append(_ad_dates(ad))
         lines.append("──────────────")
 
@@ -1900,26 +1965,31 @@ async def _ads_view(user_id: int, favorites: bool = False, page: int = 0):
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"✏️ Редагувати №{number}",
+                        text=f"№{number}. ✏️ {short}",
                         callback_data=f"adedit:{ad['id']}",
-                    ),
+                    )
+                ]
+            )
+            rows.append(
+                [
                     InlineKeyboardButton(
-                        text=f"🗑 Видалити №{number}",
+                        text=f"№{number}. 🗑 Видалити",
                         callback_data=f"ad:del:{ad['id']}",
+                    ),
+                    *(
+                        [InlineKeyboardButton(text=f"№{number}. 🔗 {short}", url=link)]
+                        if link else []
                     ),
                 ]
             )
-            if link:
-                rows.append(
-                    [
-                        InlineKeyboardButton(
-                            text=f"🔗 Відкрити №{number} в групі", url=link
-                        )
-                    ]
-                )
 
     if pages > 1:
-        prefix = "favpage" if favorites else "mypage"
+        if favorites:
+            prefix = "favpage"
+        elif auctions_only:
+            prefix = "aucpage"
+        else:
+            prefix = "mypage"
         nav = []
         if page > 0:
             nav.append(
@@ -1959,8 +2029,8 @@ async def _ads_view(user_id: int, favorites: bool = False, page: int = 0):
 
 async def _show_ads(message: Message, user_id: int,
                     favorites: bool = False, page: int = 0,
-                    edit: bool = False):
-    text, markup = await _ads_view(user_id, favorites, page)
+                    edit: bool = False, auctions_only: bool = False):
+    text, markup = await _ads_view(user_id, favorites, page, auctions_only=auctions_only)
     if edit:
         try:
             await message.edit_text(
@@ -1982,6 +2052,12 @@ async def menu_my(q: CallbackQuery):
     await _show_ads(q.message, q.from_user.id, favorites=False)
 
 
+@router.callback_query(F.data == "menu:myauc")
+async def menu_my_auctions(q: CallbackQuery):
+    await q.answer()
+    await _show_ads(q.message, q.from_user.id, favorites=False, auctions_only=True)
+
+
 @router.callback_query(F.data == "menu:fav")
 async def menu_fav(q: CallbackQuery):
     await q.answer()
@@ -2001,6 +2077,16 @@ async def my_ads_page(q: CallbackQuery):
         page = 0
     await q.answer()
     await _show_ads(q.message, q.from_user.id, favorites=False, page=page, edit=True)
+
+
+@router.callback_query(F.data.startswith("aucpage:"))
+async def my_auc_page(q: CallbackQuery):
+    try:
+        page = int(q.data.split(":", 1)[1])
+    except ValueError:
+        page = 0
+    await q.answer()
+    await _show_ads(q.message, q.from_user.id, favorites=False, page=page, edit=True, auctions_only=True)
 
 
 @router.callback_query(F.data.startswith("favpage:"))
@@ -3733,6 +3819,41 @@ async def cmd_chatid(message: Message, bot: Bot):
             )
         except Exception as e2:
             logger.warning("chatid fallback failed: %s", e2)
+
+
+@router.message(Command("pinhelp"))
+async def cmd_pinhelp(message: Message, bot: Bot):
+    """Надсилає готове повідомлення з кнопкою бота для закріплення."""
+    if message.chat.type == "private" and not _is_admin(message):
+        return
+    if not bot_username:
+        await message.answer("Бот ще не готовий, спробуйте за хвилину.")
+        return
+    url = bot_start_url("new") or f"https://t.me/{bot_username}"
+    text = (
+        "📌 <b>Як розмістити оголошення</b>\n\n"
+        "Щоб подати оголошення, натисніть кнопку нижче — бот відкриється в приваті "
+        "і допоможе створити оголошення крок за кроком.\n\n"
+        "Також можна написати боту напряму: @" + bot_username + "\n\n"
+        "❗️Оголошення в тематичних гілках публікуються через бота."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Створити оголошення", url=url)],
+        [InlineKeyboardButton(text="💬 Відкрити бота", url=f"https://t.me/{bot_username}")],
+    ])
+    sent = await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+    # Якщо адмін викликав у групі — пробуємо одразу закріпити.
+    if message.chat.type != "private" and _is_admin(message):
+        try:
+            await bot.pin_chat_message(message.chat.id, sent.message_id, disable_notification=True)
+            await message.answer("✅ Повідомлення закріплено.")
+        except Exception as e:
+            await message.answer(
+                "Повідомлення надіслано, але закріпити не вдалося. "
+                "Закріпіть його вручну (боту потрібне право «Закріплювати повідомлення»).\n"
+                f"Причина: <code>{escape(str(e))}</code>"
+            )
 
 
 @router.message(Command("scan"))
